@@ -72,7 +72,8 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
-extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
+extern uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
@@ -239,7 +240,13 @@ void governorThread(void *, wait_result_t) {
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    // All submit methods (5; NativeMetal: 19 and 21), as sheng and fuxi count them.
+    auto gpuSubmitCount = []() -> uint32_t {
+        if (&native_adreno_submit_count) return native_adreno_submit_count();
+        if (!&native_adreno_method_stats) return 0;
+        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
+    };
+    uint32_t submits = gpuSubmitCount(), recent = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
@@ -254,8 +261,8 @@ void governorThread(void *, wait_result_t) {
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
         }
-        if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
+        if (frameAbs) {
+            const uint32_t now = gpuSubmitCount();
             recent = ((recent << 1) | (now != submits)) & 15;
             submits = now;
             if (__builtin_popcount(recent) >= 2) {

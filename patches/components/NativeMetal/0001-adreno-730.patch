@@ -33,6 +33,18 @@ index 8f29c63..b39e87d 100644
                 (!a740_early_preamble_enabled() || early_preamble_disabled())) {
          // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
          // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+index e347a3a..e5a7a11 100644
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -59,6 +59,7 @@ enum NmA740TexType {
+ enum NmA740TexFilter {
+     NM_A740_FILTER_NEAREST = 0,
+     NM_A740_FILTER_LINEAR  = 1,
++    NM_A740_FILTER_CUBIC   = 2,
+ };
+ 
+ enum NmA740MipFilter {
 diff --git a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
 index dfcd3af..e5386e6 100644
 --- a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
@@ -79,6 +91,28 @@ index dfcd3af..e5386e6 100644
  #define NM_A740_GMEM_ALIGN_W            UINT32_C(16)
  #define NM_A740_GMEM_ALIGN_H            UINT32_C(4)
  #define NM_A740_GMEM_MAX_TILES          UINT32_C(256)
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index abb4fc4..afb481e 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1448,11 +1448,15 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
+     const enum a6xx_tex_aniso aniso = map_aniso(params->max_anisotropy);
+     const bool use_aniso = (aniso != A6XX_TEX_ANISO_1);
+     const enum a6xx_tex_filter mag =
+-        (params->mag_filter == NM_A740_FILTER_LINEAR)
++        (params->mag_filter == NM_A740_FILTER_CUBIC)
++            ? A6XX_TEX_CUBIC
++            : (params->mag_filter == NM_A740_FILTER_LINEAR)
+             ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
+             : A6XX_TEX_NEAREST;
+     const enum a6xx_tex_filter min =
+-        (params->min_filter == NM_A740_FILTER_LINEAR)
++        (params->min_filter == NM_A740_FILTER_CUBIC)
++            ? A6XX_TEX_CUBIC
++            : (params->min_filter == NM_A740_FILTER_LINEAR)
+             ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
+             : A6XX_TEX_NEAREST;
+     const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
 index 4476133..63dccfc 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
@@ -390,7 +424,7 @@ index 81ea117..2e76a9e 100644
      st = emit_pkt4(REG_A7XX_UCHE_UNKNOWN_0E10, uche_0e10_to_0e12, 3);
      if (st != NM_EMIT_OK) return st;
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 846f918..812af52 100644
+index 846f918..f7a6894 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
 @@ -1500,7 +1500,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
@@ -402,14 +436,83 @@ index 846f918..812af52 100644
      );
      // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
      const auto buf_cntl = RB_BUFFER_CNTL(
+@@ -2898,7 +2898,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+ 
+     // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,
+     // tu_shader.cc:2426-2485): only IJ_PERSP_CENTER_RHW forces ij_linear_{pixel,sample}, NOT frag_face/fragcoord!
+-    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;
++    // a7xx_gen1 (A730) lacks it: frag_face and fragcoord need ij_linear_pixel there, or they read garbage.
++    const bool explicit_ij_linear = writer.chip_id() == NM_ADRENO730_CHIP_ID &&
++                                    (frag_face || fragcoord_compmask != 0u);
++    const bool need_size = (valid_regid(ij_regid[3]) && !sample_shading) || explicit_ij_linear;
+     const bool need_size_persamp = valid_regid(ij_regid[3]) && sample_shading;
+     const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);
+     const auto gras_interp = GRAS_CL_INTERP_CNTL(
 diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-index c95db17..8faca9a 100644
+index c95db17..d46ffbc 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -19093,6 +19093,43 @@ int main(int argc, char **argv) {
+@@ -19093,6 +19093,100 @@ int main(int argc, char **argv) {
          }
          std::printf("PASS: Persistent PSO disk cache PM4 SDS bit-for-bit relocation parity (sharded .nmpso + flat Seatbelt functions<u64>.data)\n");
      }
++    // Adreno 730 (a7xx_gen1): frag_face / fragcoord need an explicit ij_linear_pixel (Mesa tu_shader.cc need_size).
++    for (const uint32_t chip : {NM_ADRENO730_CHIP_ID, NM_ADRENO740_CHIP_ID}) {
++        for (int mode = 0; mode < 3; ++mode) { // 0 neither, 1 face, 2 fragcoord
++            nm::pm4::IbLimits lim{};
++            lim.chip_id = chip;
++            nm::pm4::IbWriter w(lim);
++            assert(w.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++            NmRenderPipelinePayload pl{};
++            pl.vs_va = 0x100000000ULL;
++            pl.fs_va = 0x100001000ULL;
++            pl.vs_instrlen = pl.fs_instrlen = 1u;
++            pl.vs_constlen_vec4s = 8u;
++            pl.fs_constlen_vec4s = 4u;
++            pl.vs_full_regs = 2u;
++            pl.fs_full_regs = 4u;
++            pl.vs_out_count = 2u;
++            pl.vpc_stride = 8u;
++            pl.num_nonpos_var = 4u;
++            pl.mrt0_format = NM_FMT_BGRA8_UNORM;
++            pl.color_write_mask = 0xFu;
++            NmRenderPipelineLinkageExtPayload lx{};
++            for (uint32_t i = 0; i < 7u; ++i) lx.fs_ij_regid[i] = 0xFCu;
++            lx.fs_face_regid = mode == 1 ? 0x04u : 0xFCu;
++            lx.fs_sample_id_regid = lx.fs_sample_mask_in_regid = lx.fs_stencilref_regid = 0xFCu;
++            lx.fs_coord_xy_regid = mode == 2 ? 0x04u : 0xFCu;
++            lx.fs_fragcoord_compmask = mode == 2 ? 0x3u : 0u;
++            lx.fs_coord_zw_regid = 0xFCu;
++            lx.layer_loc = lx.viewport_loc = lx.primid_loc = lx.viewid_loc = 255u;
++            assert(nm::pm4::emit_render_pipeline_state(w, pl, nullptr, &lx) == NM_EMIT_OK);
++            nm::pm4::SegmentedBatch sb{};
++            assert(w.finish(sb) == NM_EMIT_OK);
++            const bool want = chip == NM_ADRENO730_CHIP_ID && mode != 0;
++            int seen = 0;
++            for (const auto &[reg, val] : extract_reg_writes(sb.words.data(), static_cast<uint32_t>(sb.words.size()))) {
++                if (reg == REG_A6XX_GRAS_CL_INTERP_CNTL) {
++                    assert(((val & A6XX_GRAS_CL_INTERP_CNTL_IJ_LINEAR_PIXEL) != 0u) == want);
++                    ++seen;
++                }
++                if (reg == REG_A6XX_RB_INTERP_CNTL) {
++                    assert(((val & A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL) != 0u) == want);
++                    ++seen;
++                }
++            }
++            assert(seen == 2);
++        }
++    }
++    // SPI cubic filter.
++    {
++        NmA740SamplerDescParams sp{};
++        sp.min_filter = sp.mag_filter = NM_A740_FILTER_CUBIC;
++        sp.max_anisotropy = 1u;
++        uint32_t d[16]{};
++        assert(nm_a740_pack_sampler_descriptor(&sp, d) == NM_EMIT_OK);
++        assert((d[0] & A6XX_TEX_SAMP_0_XY_MAG__MASK) == A6XX_TEX_SAMP_0_XY_MAG(A6XX_TEX_CUBIC));
++        assert((d[0] & A6XX_TEX_SAMP_0_XY_MIN__MASK) == A6XX_TEX_SAMP_0_XY_MIN(A6XX_TEX_CUBIC));
++    }
++    std::printf("PASS: Adreno 730 explicit ij_linear and cubic sampler\n");
 +    // Adreno 730 (a7xx_gen1): Mesa freedreno_devices.py FD730 tile limits, 2 MiB GMEM and GMEM base 0.
 +    {
 +        assert(nm_adreno_gmem_base(NM_ADRENO730_CHIP_ID) == 0u);
@@ -451,7 +554,7 @@ index c95db17..8faca9a 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7e0f3c5..515f74a 100644
+index 7e0f3c5..f2e0be3 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1410,6 +1410,12 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -487,7 +590,21 @@ index 7e0f3c5..515f74a 100644
      // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
      // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
      // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
-@@ -20542,6 +20550,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -3471,6 +3479,13 @@ static void nm_v2_apply_hud_to_metal_layer(id layerObj) {
+     }
+ }
+ 
++// UniXNU-fuxi starts iconservicesagent with CI_ENABLE_MPS=0 (its exec-env boot-arg): Core Image then scales icons
++// with its own kernels instead of MetalPerformanceShaders. Same setting here, without needing that kernel patch.
++__attribute__((constructor)) static void nm_v2_init_icon_services_env(void) {
++    const char *prog = getprogname();
++    if (prog && strcmp(prog, "iconservicesagent") == 0) setenv("CI_ENABLE_MPS", "0", 0);
++}
++
+ __attribute__((constructor)) static void nm_v2_init_ios_game_metal_hud(void) {
+     @autoreleasepool {
+         if (!nm_v2_is_ios_game_app()) return;
+@@ -20542,6 +20557,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
              ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
          const BOOL wantUbwc =
              !sDisableHeapUbwc && !isSmallHeapRt &&
@@ -495,7 +612,7 @@ index 7e0f3c5..515f74a 100644
              ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
               (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
          if (wantUbwc) {
-@@ -44176,6 +44185,7 @@ - (id)_deviceWrapper {
+@@ -44176,6 +44192,7 @@ - (id)_deviceWrapper {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -503,7 +620,7 @@ index 7e0f3c5..515f74a 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -44224,6 +44234,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
+@@ -44224,6 +44241,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -511,7 +628,7 @@ index 7e0f3c5..515f74a 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -44251,6 +44262,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+@@ -44251,6 +44269,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -519,7 +636,7 @@ index 7e0f3c5..515f74a 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-@@ -45548,6 +45560,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -45548,6 +45567,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
@@ -527,7 +644,47 @@ index 7e0f3c5..515f74a 100644
          (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
          mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-@@ -48663,7 +48676,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+@@ -48132,6 +48152,39 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                                      length:(NSUInteger)length
+                                  descriptor:(MTLTextureDescriptor *)desc
+                                 deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
++    // QuartzCore hands over block-compressed images that CoreUI already packed with newTextureLayoutWithDescriptor:,
++    // often with length 0 (iOS 26.5.2 update_metal_texture_). The memory has that layout's row stride and no page
++    // alignment, so copy it level by level instead of aliasing it.
++    uint32_t packBw = 1u, packBh = 1u, packBpp = 0u;
++    if (bytes && desc && desc.width != 0 && desc.height != 0 && desc.sampleCount <= 1 &&
++        nm_v2_texture_layout_block_metrics(desc.pixelFormat, &packBw, &packBh, &packBpp) &&
++        (packBw > 1u || packBh > 1u)) {
++        NMV2LinearTextureLayout *layout =
++            [[NMV2LinearTextureLayout alloc] initWithDescriptor:desc isHeapOrBufferBacked:NO];
++        if (layout && (length == 0 || length >= layout->_size)) {
++            MTLTextureDescriptor *shared = [desc copy];
++            shared.storageMode = MTLStorageModeShared;
++            id<MTLTexture> texture = [(id<MTLDevice>)self newTextureWithDescriptor:shared];
++            if (!texture) return nil;
++            for (NSUInteger slice = 0; slice < layout->_arraySlices; ++slice) {
++                for (NSUInteger level = 0; level < layout->_mipLevels; ++level) {
++                    const NSUInteger lw = std::max<NSUInteger>(layout->_width >> level, 1u);
++                    const NSUInteger lh = std::max<NSUInteger>(layout->_height >> level, 1u);
++                    const NSUInteger ld = std::max<NSUInteger>(layout->_depth >> level, 1u);
++                    const uint8_t *src = static_cast<const uint8_t *>(bytes) +
++                                         slice * layout->_sliceStrideBytes + layout->_levelOffset[level];
++                    [texture replaceRegion:MTLRegionMake3D(0, 0, 0, lw, lh, ld)
++                               mipmapLevel:level
++                                     slice:slice
++                                 withBytes:src
++                               bytesPerRow:(NSUInteger)layout->_levelRowBytes[level]
++                             bytesPerImage:(layout->_is3D ? (NSUInteger)layout->_levelSliceBytes[level] : 0u)];
++                }
++            }
++            if (deallocator) deallocator(bytes, length);
++            return texture;
++        }
++    }
+     if (!bytes || length == 0 || !desc || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
+         nm_v2_oslog_err("newTexNoCopy -> nil (invalid_args bytes=%p len=%lu fmt=%lu %lux%lu)",
+                         bytes, (unsigned long)length,
+@@ -48663,7 +48716,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
      }
      const size_t sz = (size_t)st.st_size;
      struct statfs sfs{};
@@ -537,7 +694,23 @@ index 7e0f3c5..515f74a 100644
      if (roMount) {
          void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
          close(fd);
-@@ -50996,7 +51010,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50685,8 +50739,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+ 
+ static const char *nm_v2_compiler_rev_str(void) {
+ #if NM_V2_HAS_AIR_COMPILER
+-    const char *rev = nm_air_compiler_revision();
+-    return rev ? rev : "air-to-nir-v2";
++    // Saved pipelines hold emitted PM4, so a PM4 fix needs its own suffix here. The shader cache keeps
++    // nm_air_compiler_revision() and stays valid.
++    static const std::string rev = []() {
++        const char *base = nm_air_compiler_revision();
++        return std::string(base ? base : "air-to-nir-v2") + "+pm4.2";
++    }();
++    return rev.c_str();
+ #else
+     return "nm-v2-no-air";
+ #endif
+@@ -50996,7 +51055,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
      uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
      if (fn->_pvtmemSizeBytes > 0u) {
          uint64_t pvtTotalBo = 0ULL;
@@ -546,7 +719,7 @@ index 7e0f3c5..515f74a 100644
              if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
              return nil;
          }
-@@ -51950,7 +51964,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51950,7 +52009,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (vsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -555,7 +728,7 @@ index 7e0f3c5..515f74a 100644
              !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -51965,7 +51979,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51965,7 +52024,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (fsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -564,6 +737,30 @@ index 7e0f3c5..515f74a 100644
              !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+@@ -53275,14 +53334,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+     sp.lod_min_clamp = 0.0f;
+     sp.lod_max_clamp = 1000.0f;
+     if (descriptor) {
+-        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+-        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+-            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
+-        }
+-        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
+-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+-        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
+-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
++        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter (TPL1 bicubic weights are
++        // programmed with the context state).
++        const auto mapFilter = [](NSUInteger filter) {
++            return filter == 2u ? NM_A740_FILTER_CUBIC
++                 : filter == (NSUInteger)MTLSamplerMinMagFilterLinear ? NM_A740_FILTER_LINEAR
++                                                                     : NM_A740_FILTER_NEAREST;
++        };
++        sp.min_filter = mapFilter((NSUInteger)descriptor.minFilter);
++        sp.mag_filter = mapFilter((NSUInteger)descriptor.magFilter);
+         switch (descriptor.mipFilter) {
+             case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A740_MIP_NEAREST; break;
+             case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A740_MIP_LINEAR; break;
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
 index a5be5f6..bcd34d5 100644
 --- a/rust/metal-plan/src/layout.rs

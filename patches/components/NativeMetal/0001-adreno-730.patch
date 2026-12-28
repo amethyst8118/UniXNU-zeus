@@ -554,7 +554,7 @@ index c95db17..d46ffbc 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7e0f3c5..f2e0be3 100644
+index 7e0f3c5..01dac5e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1410,6 +1410,12 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -604,7 +604,28 @@ index 7e0f3c5..f2e0be3 100644
  __attribute__((constructor)) static void nm_v2_init_ios_game_metal_hud(void) {
      @autoreleasepool {
          if (!nm_v2_is_ios_game_app()) return;
-@@ -20542,6 +20557,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -13863,6 +13878,20 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+           linearBytesPerImage:(NSUInteger)linearBytesPerImage;
+ @end
+ 
++// Runs a no-copy caller's deallocator when the texture it is attached to is destroyed.
++@interface NMV2NoCopyRelease : NSObject {
++@public
++    void *_bytes;
++    NSUInteger _length;
++    void (^_deallocator)(void *pointer, NSUInteger length);
++}
++@end
++@implementation NMV2NoCopyRelease
++- (void)dealloc {
++    if (_deallocator) _deallocator(_bytes, _length);
++}
++@end
++
+ @implementation NMV2LinearTextureLayout
+ + (void)load {
+     Protocol *p = objc_getProtocol("MTLTextureLayout");
+@@ -20542,6 +20571,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
              ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
          const BOOL wantUbwc =
              !sDisableHeapUbwc && !isSmallHeapRt &&
@@ -612,7 +633,7 @@ index 7e0f3c5..f2e0be3 100644
              ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
               (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
          if (wantUbwc) {
-@@ -44176,6 +44192,7 @@ - (id)_deviceWrapper {
+@@ -44176,6 +44206,7 @@ - (id)_deviceWrapper {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -620,7 +641,7 @@ index 7e0f3c5..f2e0be3 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -44224,6 +44241,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
+@@ -44224,6 +44255,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -628,7 +649,7 @@ index 7e0f3c5..f2e0be3 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -44251,6 +44269,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+@@ -44251,6 +44283,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -636,7 +657,7 @@ index 7e0f3c5..f2e0be3 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-@@ -45548,6 +45567,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -45548,6 +45581,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
@@ -644,7 +665,7 @@ index 7e0f3c5..f2e0be3 100644
          (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
          mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-@@ -48132,6 +48152,39 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -48132,6 +48166,48 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
                                       length:(NSUInteger)length
                                   descriptor:(MTLTextureDescriptor *)desc
                                  deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
@@ -677,14 +698,23 @@ index 7e0f3c5..f2e0be3 100644
 +                             bytesPerImage:(layout->_is3D ? (NSUInteger)layout->_levelSliceBytes[level] : 0u)];
 +                }
 +            }
-+            if (deallocator) deallocator(bytes, length);
++            // The callback may release the image itself, and RenderBox retains that image only after this returns:
++            // run it when the texture dies, never here.
++            if (deallocator) {
++                NMV2NoCopyRelease *release = [NMV2NoCopyRelease new];
++                release->_bytes = bytes;
++                release->_length = length;
++                release->_deallocator = [deallocator copy];
++                static char key;
++                objc_setAssociatedObject(texture, &key, release, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++            }
 +            return texture;
 +        }
 +    }
      if (!bytes || length == 0 || !desc || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
          nm_v2_oslog_err("newTexNoCopy -> nil (invalid_args bytes=%p len=%lu fmt=%lu %lux%lu)",
                          bytes, (unsigned long)length,
-@@ -48663,7 +48716,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+@@ -48663,7 +48739,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
      }
      const size_t sz = (size_t)st.st_size;
      struct statfs sfs{};
@@ -694,7 +724,7 @@ index 7e0f3c5..f2e0be3 100644
      if (roMount) {
          void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
          close(fd);
-@@ -50685,8 +50739,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50685,8 +50762,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
  
  static const char *nm_v2_compiler_rev_str(void) {
  #if NM_V2_HAS_AIR_COMPILER
@@ -710,7 +740,7 @@ index 7e0f3c5..f2e0be3 100644
  #else
      return "nm-v2-no-air";
  #endif
-@@ -50996,7 +51055,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50996,7 +51078,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
      uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
      if (fn->_pvtmemSizeBytes > 0u) {
          uint64_t pvtTotalBo = 0ULL;
@@ -719,7 +749,7 @@ index 7e0f3c5..f2e0be3 100644
              if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
              return nil;
          }
-@@ -51950,7 +52009,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51950,7 +52032,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (vsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -728,7 +758,7 @@ index 7e0f3c5..f2e0be3 100644
              !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -51965,7 +52024,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51965,7 +52047,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (fsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -737,7 +767,7 @@ index 7e0f3c5..f2e0be3 100644
              !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -53275,14 +53334,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+@@ -53275,14 +53357,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
      sp.lod_min_clamp = 0.0f;
      sp.lod_max_clamp = 1000.0f;
      if (descriptor) {

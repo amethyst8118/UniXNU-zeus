@@ -507,6 +507,48 @@
       "original_sha256": "270e3f8691f72932d5b54c15ba75782fa0a900b4afe6ad4133552961da730434",
       "native_symbol": "_xnu_image4_storage_data",
       "evidence": "identical bytes to a reviewed function bound to _xnu_image4_storage_data (carried 2026-11-21); callers: AppleImage4."
+    },
+    {
+      "original": "0xfffffff00a82b170",
+      "original_size": 72,
+      "original_sha256": "b6399236079da7c3052b579a4ed9ac7741aae974118c4dec1cca2a96fe1a97b7",
+      "native_symbol": "_ml_get_cpu_number",
+      "evidence": "The matcher of the 3cc0bdc build (UniXNU 71400b5) resolved it to this symbol (kernel.map.json, reference order/symbol); lost when UniXNU 45d3308c changed the surrounding native code. Body read against the xnu 12377 source."
+    },
+    {
+      "original": "0xfffffff00a82b1b8",
+      "original_size": 108,
+      "original_sha256": "34e47c2fd2b6987a2160949ebc8b1c093e941b05ea59b13dd41441f50d757f6e",
+      "native_symbol": "_ml_get_cluster_number",
+      "evidence": "The matcher of the 3cc0bdc build (UniXNU 71400b5) resolved it to this symbol (kernel.map.json, reference order/symbol); lost when UniXNU 45d3308c changed the surrounding native code. Body read against the xnu 12377 source."
+    },
+    {
+      "original": "0xfffffff00a82b224",
+      "original_size": 72,
+      "original_sha256": "a73ee0bda0c0844edf227699e8acee2be40b0fc5e43c38f1b48607745fc2a5e3",
+      "native_symbol": "_ml_get_cpu_number_local",
+      "evidence": "The matcher of the 3cc0bdc build (UniXNU 71400b5) resolved it to this symbol (kernel.map.json, reference order/symbol); lost when UniXNU 45d3308c changed the surrounding native code. Body read against the xnu 12377 source."
+    },
+    {
+      "original": "0xfffffff00a82b26c",
+      "original_size": 112,
+      "original_sha256": "f4667b0416f66e25efbb17ac28f5cd85386e7494e8aa24c57d106e3480922b03",
+      "native_symbol": "_ml_get_cluster_number_local",
+      "evidence": "The matcher of the 3cc0bdc build (UniXNU 71400b5) resolved it to this symbol (kernel.map.json, reference order/symbol); lost when UniXNU 45d3308c changed the surrounding native code. Body read against the xnu 12377 source."
+    },
+    {
+      "original": "0xfffffff00a70576c",
+      "original_size": 32,
+      "original_sha256": "c18ce5345524bc5d8de17b95e2593d7cae394042e65f210c3a4556df767868f8",
+      "native_symbol": "_task_set_cs_auxiliary_info",
+      "evidence": "The matcher of the 3cc0bdc build (UniXNU 71400b5) resolved it to this symbol (kernel.map.json, reference order/symbol); lost when UniXNU 45d3308c changed the surrounding native code. Body read against the xnu 12377 source."
+    },
+    {
+      "original": "0xfffffff00a705968",
+      "original_size": 16,
+      "original_sha256": "a9d60aadaada58ec140edf770dfb39971f56b3b708d4b8fd7bb2f8f77741170f",
+      "native_symbol": "_task_is_app_suspended",
+      "evidence": "The matcher of the 3cc0bdc build (UniXNU 71400b5) resolved it to this symbol (kernel.map.json, reference order/symbol); lost when UniXNU 45d3308c changed the surrounding native code. Body read against the xnu 12377 source."
     }
   ],
   "data": [

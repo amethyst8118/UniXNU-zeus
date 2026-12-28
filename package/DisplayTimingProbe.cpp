@@ -10,6 +10,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include "ZeusPanelRate.h"
 
 // [0] stage (1 mapped, 2 first sample, 3 second sample; negative: the step that failed), [1] MDP hardware version,
 // per interface i (0, 1) at [2 + 8 * i]: timing engine enable, config, frame/line counter enable, frame count at the first sample,
@@ -51,6 +52,7 @@ unsigned gLevel;
 unsigned gAutorefresh;
 }  // namespace
 extern "C" {volatile uint32_t native_dpu_autorefresh[5];}
+extern "C" unsigned native_legacy_refresh_hz(void);
 namespace {
 
 // The frame period in microseconds on an interface's line counter: the shortest time between two wraps seen within 100 ms. A wrap is a count
@@ -81,21 +83,81 @@ uint32_t framePeriodUs(volatile uint32_t *mdp, uint32_t intf) {
     return best;
 }
 
+// panel-hz=120 (zeus): puts the panel at 120 Hz with its own device-tree sequence (ZeusPanelRate.h). Off, or if any check fails, the panel
+// stays at the boot loader's 60 Hz. native_zeus_panel: the zeus_panel::Result words.
+uint32_t dsiRead(void *c, uint32_t at) {const uint32_t v = static_cast<volatile uint32_t **>(c)[0][at / 4]; __asm__ volatile("dmb oshld" ::: "memory"); return v;}
+void dsiWrite(void *c, uint32_t at, uint32_t v) {static_cast<volatile uint32_t **>(c)[0][at / 4] = v; __asm__ volatile("dsb oshst" ::: "memory");}
+uint32_t intfRead(void *c, uint32_t at) {const uint32_t v = static_cast<volatile uint32_t **>(c)[1][at / 4]; __asm__ volatile("dmb oshld" ::: "memory"); return v;}
+void intfWrite(void *c, uint32_t at, uint32_t v) {static_cast<volatile uint32_t **>(c)[1][at / 4] = v; __asm__ volatile("dsb oshst" ::: "memory");}
+void delayUs(void *, unsigned us) {IODelay(us);}
+void sleepMs(void *, unsigned ms) {IOSleep(ms);}
+uint64_t nowNs(void *) {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns;}
+
+zeus_panel::Result gPanel;
+unsigned setUpPanel() {
+    unsigned hz = 60, wanted = 0;
+    IODeviceMemory *mdpMemory = IODeviceMemory::withRange(kMdp, kMdpBytes), *dsiMemory = IODeviceMemory::withRange(0xae94000, 0x400);
+    IOMemoryMap *mdpMap = mdpMemory ? mdpMemory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *dsiMap = dsiMemory ? dsiMemory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (mdpMemory) mdpMemory->release();
+    if (dsiMemory) dsiMemory->release();
+    if (mdpMap) {
+        volatile uint32_t *m = reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+        for (unsigned i = 0; i < 2; ++i) {
+            volatile uint32_t *reg = &m[(kIntf[i] + kAutorefresh) / 4];
+            const uint32_t before = *reg;
+            native_dpu_autorefresh[2 * i] = before;
+            if (before & 0x80000000u) {*reg = 0x80000000u | gAutorefresh; __asm__ volatile("dsb sy" ::: "memory");}
+            native_dpu_autorefresh[2 * i + 1] = *reg;
+        }
+        if (PE_parse_boot_argn("panel-hz", &wanted, sizeof wanted) && wanted && dsiMap) {
+            volatile uint32_t *blocks[2] = {reinterpret_cast<volatile uint32_t *>(dsiMap->getVirtualAddress()), m + kIntf[0] / 4};
+            const zeus_panel::Io io = {blocks, dsiRead, dsiWrite, intfRead, intfWrite, delayUs, sleepMs, nowNs};
+            hz = zeus_panel::Switch(io, gPanel).run(wanted);
+            const zeus_panel::Result &p = gPanel;
+            IOLog("zeus-panel: asked %u Hz, runs at %u Hz; error %u send %u restored %u; frames/s before %u.%03u after %u.%03u; link busy %u us a "
+                  "frame; tear %#x -> %#x autorefresh %#x\n", wanted, hz, p.error, p.sendError, p.restored, p.milliHzBefore / 1000,
+                  p.milliHzBefore % 1000, p.milliHzAfter / 1000, p.milliHzAfter % 1000, p.busyUs, p.tearBefore, p.tearAfter, p.autorefresh);
+            IOLog("zeus-panel: dsi status %#x interrupt %#x ack %#x\n", p.dsiStatus, p.dsiInterrupt, p.dsiAck);
+        }
+    }
+    OSSafeReleaseNULL(mdpMap);
+    OSSafeReleaseNULL(dsiMap);
+    return hz;
+}
+unsigned gPanelState, gPanelHz;   // state: 0 not asked, 1 being set up, 2 known
+}  // namespace
+
+// The display driver's rate (GopFramebuffer declares it weak: "a platform may answer otherwise"): what the panel really runs at, so iOS
+// never paces frames for a rate the panel did not take. The first caller sets the panel up; the driver asks while it starts, before its
+// first frame. Without panel-hz the answer is the boot argument vsync, as before.
+extern "C" unsigned native_legacy_refresh_hz(void) {
+    if (__atomic_load_n(&gPanelState, __ATOMIC_ACQUIRE) == 2) return gPanelHz;
+    unsigned vsync = 120, panel = 0;
+    PE_parse_boot_argn("vsync", &vsync, sizeof vsync);
+    PE_parse_boot_argn("panel-hz", &panel, sizeof panel);
+    if (!gAutorefresh) return panel && vsync > 60 ? 60 : vsync;
+    unsigned idle = 0;
+    if (!__atomic_compare_exchange_n(&gPanelState, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&gPanelState, __ATOMIC_ACQUIRE) != 2) IOSleep(5);
+        return gPanelHz;
+    }
+    const unsigned hz = setUpPanel();
+    gPanelHz = panel ? hz : vsync;
+    __atomic_store_n(&gPanelState, 2u, __ATOMIC_RELEASE);
+    return gPanelHz;
+}
+
+namespace {
 void dpuThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "dpu");
     if (gAutorefresh) {
+        native_legacy_refresh_hz();
         IODeviceMemory *early = IODeviceMemory::withRange(kMdp, kMdpBytes);
         IOMemoryMap *emap = early ? early->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
         if (early) early->release();
         if (emap) {
             volatile uint32_t *m = reinterpret_cast<volatile uint32_t *>(emap->getVirtualAddress());
-            for (unsigned i = 0; i < 2; ++i) {
-                volatile uint32_t *reg = &m[(kIntf[i] + kAutorefresh) / 4];
-                const uint32_t before = *reg;
-                native_dpu_autorefresh[2 * i] = before;
-                if (before & 0x80000000u) {*reg = 0x80000000u | gAutorefresh; __asm__ volatile("dsb sy" ::: "memory");}
-                native_dpu_autorefresh[2 * i + 1] = *reg;
-            }
             const uint32_t f0 = m[(kIntf[0] + kFrameCount) / 4];
             IOSleep(1000);
             native_dpu_autorefresh[4] = m[(kIntf[0] + kFrameCount) / 4] - f0;

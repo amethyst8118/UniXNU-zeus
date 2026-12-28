@@ -1,0 +1,125 @@
+diff --git a/NativeAdrenoVm.cpp b/NativeAdrenoVm.cpp
+index 316614b..8c2a136 100644
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -12,6 +12,21 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
+  * coherent mappings at map, unmap, submission and completion. */
+ extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
+ static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
++extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
++/* zeus: the rule of 54b41b8 (b686b90), dropped upstream for clients that send a submit manifest. GPU-written imports are mapped
++ * non-coherent, the CPU does not touch their pixels while the GPU owns them, and they are cleaned at map and invalidated at unmap: no
++ * maintenance per submission or completion. zeus's Metal add-on sends no manifest, so without the rule every job cleans every import
++ * (gpum85: 20 MiB and 0.8 ms per submission). gpu-import-maint=1 gives upstream's behaviour. */
++extern "C" {volatile uint32_t native_adreno_import_maint=~0u;}
++static bool importedUntouched(const NativeAdrenoMemory *memory)
++{
++    if(native_adreno_import_maint==~0u) {
++        static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="gpu-import-maint";
++        uint32_t on=0;PE_parse_boot_argn(kArg,&on,sizeof on);
++        native_adreno_import_maint=on?1u:0u;
++    }
++    return !native_adreno_import_maint && native_adreno_io_coherent && memory->imported();
++}
+ extern "C" {volatile uint64_t native_adreno_maint_kind[8][3];volatile uint64_t native_adreno_maint_walk[8];
+     volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint64_t native_adreno_obs3_stats[2][26]{};}
+ extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+@@ -599,7 +614,8 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+         /* M4.8 R1-2: Non-coherent imported writable mappings (impw) only need unmap-time acquireDeviceWrites
+          * when a GPU write is still unacquired (gpu_write_jobs > 0) or under gpu-maint-all=1. Read-only-in-practice
+          * impw BOs (98.5% of WS) and BOs whose GPU writes already retired via acquireImported* skip redundant dc civac. */
+-        const bool skip_unmap_acquire=record->memory->imported() && record->gpu_write_jobs==0 && !maintainAll();
++        const bool skip_unmap_acquire=record->memory->imported() && record->gpu_write_jobs==0 && !maintainAll() &&
++            !importedUntouched(record->memory);
+         if(!skip_unmap_acquire && record->memory->acquireDeviceWrites(0,record->memory->bytes())!=kIOReturnSuccess)
+             return fail(ArmSmmu4KIoError);
+     }
+@@ -675,7 +691,7 @@ uint32_t NativeAdrenoVm::mode() const
+ void NativeAdrenoVm::enlist(Mapping *m)
+ {
+     const NativeAdrenoMemory *memory=m->memory;
+-    const bool coherent=coherentMapping(m->writeback);
++    const bool coherent=coherentMapping(m->writeback) || importedUntouched(memory);
+     const bool written=memory->imported() && (m->permissions&ArmSmmu4KWrite);
+     unsigned work=0;
+     /* As publishMapped, acquireImported and reassertWriteCombined decide for one mapping. */
+@@ -728,7 +744,7 @@ IOReturn NativeAdrenoVm::publishMapped()
+             Mapping &m=mappings_[i];
+             if(!m.memory)continue;
+             m.last_cleaned_cpu_tag=0;m.cleaned_lo_page=0;m.cleaned_hi_page=0;
+-            if(coherentMapping(m.writeback)) {
++            if(coherentMapping(m.writeback) || importedUntouched(m.memory)) {
+                 native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;
+                 native_adreno_maint_kind[m.kind][2]=native_adreno_maint_kind[m.kind][2]+1;continue;
+             }
+@@ -815,7 +831,7 @@ IOReturn NativeAdrenoVm::acquireImported(const uint64_t *retiring_vm_next,size_t
+         for(size_t i=0;i<high_;++i) {
+             Mapping &m=mappings_[i];
+             if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+-            if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
++            if(coherentMapping(m.writeback) || importedUntouched(m.memory)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
+             if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError);
+             const uint32_t dec=decFor(m);
+             m.gpu_write_jobs=m.gpu_write_jobs>dec?m.gpu_write_jobs-dec:0;
+@@ -998,7 +1014,7 @@ bool NativeAdrenoVm::needsAcquireWork(const NativeAdrenoSubmitManifest &manifest
+         for(size_t i=0;i<high_;++i) {
+             const Mapping &m=mappings_[i];
+             if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+-            if(coherentMapping(m.writeback))continue;
++            if(coherentMapping(m.writeback) || importedUntouched(m.memory))continue;
+             if(m.memory->needsAcquireDeviceWrites())return true;
+         }
+         return false;
+@@ -1147,7 +1163,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(uint64_t v
+         for(size_t i=0;i<high_;++i) {
+             Mapping &m=mappings_[i];
+             if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+-            if(coherentMapping(m.writeback)) {++coh;continue;}
++            if(coherentMapping(m.writeback) || importedUntouched(m.memory)) {++coh;continue;}
+             if(!m.memory->needsAcquireDeviceWrites())continue;
+             if(start+local>=capacity)return AcquireCollect::Overflow;
+             const uint32_t dec=(!vm_next || m.handle<vm_next)?1u:0u;
+@@ -1158,7 +1174,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(uint64_t v
+         native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+coh;
+         for(size_t i=0;i<high_;++i) {
+             Mapping &m=mappings_[i];
+-            if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite) || coherentMapping(m.writeback))continue;
++            if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite) || coherentMapping(m.writeback) || importedUntouched(m.memory))continue;
+             if(!m.memory->needsAcquireDeviceWrites() && (!vm_next || m.handle<vm_next) && m.gpu_write_jobs)--m.gpu_write_jobs;
+         }
+     } else {
+diff --git a/tests/test_maintenance.cpp b/tests/test_maintenance.cpp
+index f13f519..587a4cd 100644
+--- a/tests/test_maintenance.cpp
++++ b/tests/test_maintenance.cpp
+@@ -10,6 +10,7 @@
+ #define BYTES 0x40000
+ #define CB 0x22000
+ extern "C" volatile uint32_t native_adreno_io_coherent,native_adreno_coherent_skips[4];
++extern "C" volatile uint32_t native_adreno_import_maint;
+ IOReturn NativeAdrenoQueryCpuPages(NativeAdrenoCpuState *out)
+ {CHECK(out);*out={};return kIOReturnSuccess;}
+ /* Maintenance through a kernel mapping, counted for the buffers under test only (a map also cleans its new table pages this way):
+@@ -261,6 +262,22 @@ int main()
+             native_adreno_maint_kind[NativeAdrenoKindImportWritten][0]==a.kind[NativeAdrenoKindImportWritten][0]+1);
+         CHECK(s.vm.acquireImported()==kIOReturnSuccess && fixture.physical_calls==a.physical+6);
+         CHECK(native_adreno_maint_walk[3]==a.walk[3]+1 && native_adreno_maint_walk[4]==a.walk[4]+2);
++        /* zeus, the default: once the GPU is IO coherent an import costs nothing per job, and the written one is invalidated at unmap. */
++        native_adreno_import_maint=0;native_adreno_io_coherent=1;
++        {
++            Counters z;
++            CHECK(s.vm.publishMapped()==kIOReturnSuccess && s.vm.acquireImported()==kIOReturnSuccess);
++            CHECK(fixture.physical_calls==z.physical);
++            CHECK(native_adreno_coherent_skips[2]==z.coherent[2]+2 && native_adreno_coherent_skips[3]==z.coherent[3]+1);
++            NativeAdrenoMemory other;uint64_t o=0;
++            CHECK(other.importTask(task,0x20000000,2*4096,40,2*4096)==kIOReturnSuccess);
++            CHECK(s.vm.map(&other,0,0x820000,3,0,2,&o)==kIOReturnSuccess && s.vm.publishMapped()==kIOReturnSuccess);
++            const unsigned before=fixture.physical_calls;
++            CHECK(s.vm.unmap(o)==kIOReturnSuccess && fixture.physical_calls==before+2);
++            CHECK(other.release()==kIOReturnSuccess);
++        }
++        /* gpu-import-maint=1: upstream's rule. The mode change needs a new classification. */
++        native_adreno_import_maint=1;native_adreno_io_coherent=0;CHECK(s.vm.publishMapped()==kIOReturnSuccess);
+         native_adreno_io_coherent=1;
+         Counters b;
+         CHECK(s.vm.publishMapped()==kIOReturnSuccess && s.vm.acquireImported()==kIOReturnSuccess);

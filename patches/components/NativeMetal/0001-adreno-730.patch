@@ -91,6 +91,29 @@ index dfcd3af..e5386e6 100644
  #define NM_A740_GMEM_ALIGN_W            UINT32_C(16)
  #define NM_A740_GMEM_ALIGN_H            UINT32_C(4)
  #define NM_A740_GMEM_MAX_TILES          UINT32_C(256)
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index d8a42fe..ee15913 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -204,8 +204,10 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
+ 
+ /* Pre-compile the immutable subset of a render pipeline's A740 register state into raw PM4
+  * dwords for upload into a persistent state segment bound via `CP_SET_DRAW_STATE` (group_id=0).
++ * chip_id is the device's: some of this state differs by generation (0 = Adreno 740).
+  * Returns NM_EMIT_ERR_OUT_OF_CAPACITY if out_capacity_words is smaller than required. */
+ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
++    uint32_t chip_id,
+     const NmRenderPipelinePayload *pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
+@@ -217,6 +219,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+ /* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
+  * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
+ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
++    uint32_t chip_id,
+     const NmRenderPipelinePayload *pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
 diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
 index abb4fc4..afb481e 100644
 --- a/cpp/pm4-a740/src/descriptors_a740.cpp
@@ -114,7 +137,7 @@ index abb4fc4..afb481e 100644
              : A6XX_TEX_NEAREST;
      const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 4476133..63dccfc 100644
+index 4476133..c9307b8 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -500,7 +500,7 @@ std::atomic<uint64_t> g_vsc_diag_over_budget{0};
@@ -260,6 +283,38 @@ index 4476133..63dccfc 100644
                                                                 sys_fb_desc_words, sys_fb_tex_count)) {
                                      g_pm4_last_tag = "sys_fb_pack";
                                      return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+@@ -11814,6 +11819,7 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
+ }
+ 
+ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
++    uint32_t chip_id,
+     const NmRenderPipelinePayload *pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
+@@ -11829,6 +11835,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+     try {
+ #endif
+         nm::pm4::IbLimits lim{};
++        if (chip_id != 0u) lim.chip_id = chip_id;
+         lim.max_segments = 1;
+         lim.emit_ib1_preamble = false;
+         lim.max_dwords_per_ib = 1024u;
+@@ -11861,6 +11868,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+ }
+ 
+ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
++    uint32_t chip_id,
+     const NmRenderPipelinePayload *pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
+@@ -11876,6 +11884,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+     try {
+ #endif
+         nm::pm4::IbLimits lim{};
++        if (chip_id != 0u) lim.chip_id = chip_id;
+         lim.max_segments = 1;
+         lim.emit_ib1_preamble = false;
+         lim.max_dwords_per_ib = 1024u;
 diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
 index 54bd9d0..bb640b3 100644
 --- a/cpp/pm4-a740/src/gmem_a740.cpp
@@ -449,10 +504,87 @@ index 846f918..f7a6894 100644
      const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);
      const auto gras_interp = GRAS_CL_INTERP_CNTL(
 diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-index c95db17..d46ffbc 100644
+index c95db17..e0b3683 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -19093,6 +19093,100 @@ int main(int argc, char **argv) {
+@@ -9051,7 +9051,7 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
+ 
+         uint32_t sds_words[512]{};
+         uint32_t sds_cnt = 0u;
+-        assert(nm_pm4_a740_compile_pso_draw_state(&pso, nullptr, nullptr, nullptr,
++        assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &pso, nullptr, nullptr, nullptr,
+                                                   sds_words, 512u, &sds_cnt) == NM_EMIT_OK);
+         assert(sds_cnt >= 100u && sds_cnt <= 320u);
+ 
+@@ -9538,9 +9538,9 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
+             uint32_t sds_norm = 0u, sds_fbA = 0u;
+             if (cfg.sds) {
+                 uint32_t buf[512]{};
+-                assert(nm_pm4_a740_compile_pso_draw_state(&pso_norm, nullptr, nullptr, nullptr,
++                assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &pso_norm, nullptr, nullptr, nullptr,
+                                                           buf, 512u, &sds_norm) == NM_EMIT_OK);
+-                assert(nm_pm4_a740_compile_pso_draw_state(&pso_fbA, nullptr, nullptr, nullptr,
++                assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &pso_fbA, nullptr, nullptr, nullptr,
+                                                           buf, 512u, &sds_fbA) == NM_EMIT_OK);
+                 // SP_UPDATE_CNTL stays inline: the SDS group never carries it.
+                 for (const auto &[reg, val] : extract_reg_writes(buf, sds_fbA)) {
+@@ -9689,7 +9689,7 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
+         uint32_t sds1 = 0u;
+         if (p1_sds) {
+             uint32_t buf[512]{};
+-            assert(nm_pm4_a740_compile_pso_draw_state(&pso1, nullptr, nullptr, nullptr,
++            assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &pso1, nullptr, nullptr, nullptr,
+                                                       buf, 512u, &sds1) == NM_EMIT_OK);
+         }
+         std::vector<uint8_t> pl;
+@@ -12205,13 +12205,13 @@ void test_fs_prefetch_reemitted_after_pipeline_bind() {
+         uint32_t sds_a = 0u, sds_b = 0u;
+         if (cfg.sds) {
+             uint32_t buf[512]{};
+-            assert(nm_pm4_a740_compile_pso_draw_state(&pso_a, nullptr, nullptr, nullptr,
++            assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &pso_a, nullptr, nullptr, nullptr,
+                                                       buf, 512u, &sds_a) == NM_EMIT_OK);
+             for (const auto &[reg, val] : extract_reg_writes(buf, sds_a)) {
+                 (void)val;
+                 assert(reg != pf_cntl_reg);
+             }
+-            assert(nm_pm4_a740_compile_pso_draw_state(&pso_b, nullptr, nullptr, nullptr,
++            assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &pso_b, nullptr, nullptr, nullptr,
+                                                       buf, 512u, &sds_b) == NM_EMIT_OK);
+             for (const auto &[reg, val] : extract_reg_writes(buf, sds_b)) {
+                 (void)val;
+@@ -15689,7 +15689,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+             uint32_t bin_sds[256]{};
+             uint32_t bin_cnt = 0u;
+             assert(nm_pm4_a740_compile_pso_draw_state_binning(
+-                       &pso, nullptr, nullptr, nullptr, bin_sds, 256u, &bin_cnt) == NM_EMIT_OK);
++                       NM_ADRENO740_CHIP_ID, &pso, nullptr, nullptr, nullptr, bin_sds, 256u, &bin_cnt) == NM_EMIT_OK);
+             assert(bin_cnt > 0u && bin_cnt < 128u);
+             const uint32_t reg_prog0 = SP_REG_PROG_ID_0(A7XX, .dword = 0u).reg;
+             bool saw_vs_base = false, saw_prog0 = false, saw_vfd1 = false;
+@@ -18988,8 +18988,8 @@ int main(int argc, char **argv) {
+ 
+         uint32_t sds1[512]{}, bin1[512]{};
+         uint32_t sds1_n = 0u, bin1_n = 0u;
+-        assert(nm_pm4_a740_compile_pso_draw_state(&p1, &mrt, &lk, &ext1, sds1, 512u, &sds1_n) == NM_EMIT_OK);
+-        assert(nm_pm4_a740_compile_pso_draw_state_binning(&p1, &mrt, &lk, &ext1, bin1, 512u, &bin1_n) == NM_EMIT_OK);
++        assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &p1, &mrt, &lk, &ext1, sds1, 512u, &sds1_n) == NM_EMIT_OK);
++        assert(nm_pm4_a740_compile_pso_draw_state_binning(NM_ADRENO740_CHIP_ID, &p1, &mrt, &lk, &ext1, bin1, 512u, &bin1_n) == NM_EMIT_OK);
+         assert(sds1_n > 40u && bin1_n > 20u);
+ 
+         nm::pso_cache::Record rec{};
+@@ -19028,8 +19028,8 @@ int main(int argc, char **argv) {
+         ext2.fs_pvtmem_va = 0x0000004456780000ULL;
+         uint32_t sds2_cold[512]{}, bin2_cold[512]{};
+         uint32_t sds2_n = 0u, bin2_n = 0u;
+-        assert(nm_pm4_a740_compile_pso_draw_state(&p2, &mrt, &lk, &ext2, sds2_cold, 512u, &sds2_n) == NM_EMIT_OK);
+-        assert(nm_pm4_a740_compile_pso_draw_state_binning(&p2, &mrt, &lk, &ext2, bin2_cold, 512u, &bin2_n) == NM_EMIT_OK);
++        assert(nm_pm4_a740_compile_pso_draw_state(NM_ADRENO740_CHIP_ID, &p2, &mrt, &lk, &ext2, sds2_cold, 512u, &sds2_n) == NM_EMIT_OK);
++        assert(nm_pm4_a740_compile_pso_draw_state_binning(NM_ADRENO740_CHIP_ID, &p2, &mrt, &lk, &ext2, bin2_cold, 512u, &bin2_n) == NM_EMIT_OK);
+         assert(sds2_n == sds1_n && bin2_n == bin1_n);
+ 
+         // Round-trip via BOTH sharded `.nmpso` AND flat Seatbelt `functions<u64>.data` layouts!
+@@ -19093,6 +19093,115 @@ int main(int argc, char **argv) {
          }
          std::printf("PASS: Persistent PSO disk cache PM4 SDS bit-for-bit relocation parity (sharded .nmpso + flat Seatbelt functions<u64>.data)\n");
      }
@@ -490,6 +622,21 @@ index c95db17..d46ffbc 100644
 +            const bool want = chip == NM_ADRENO730_CHIP_ID && mode != 0;
 +            int seen = 0;
 +            for (const auto &[reg, val] : extract_reg_writes(sb.words.data(), static_cast<uint32_t>(sb.words.size()))) {
++                if (reg == REG_A6XX_GRAS_CL_INTERP_CNTL) {
++                    assert(((val & A6XX_GRAS_CL_INTERP_CNTL_IJ_LINEAR_PIXEL) != 0u) == want);
++                    ++seen;
++                }
++                if (reg == REG_A6XX_RB_INTERP_CNTL) {
++                    assert(((val & A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL) != 0u) == want);
++                    ++seen;
++                }
++            }
++            assert(seen == 2);
++            // The state real pipelines use is compiled ahead of the draw: it must know the chip too.
++            uint32_t sds[512], sds_n = 0u;
++            assert(nm_pm4_a740_compile_pso_draw_state(chip, &pl, nullptr, &lx, nullptr, sds, 512u, &sds_n) == NM_EMIT_OK);
++            seen = 0;
++            for (const auto &[reg, val] : extract_reg_writes(sds, sds_n)) {
 +                if (reg == REG_A6XX_GRAS_CL_INTERP_CNTL) {
 +                    assert(((val & A6XX_GRAS_CL_INTERP_CNTL_IJ_LINEAR_PIXEL) != 0u) == want);
 +                    ++seen;
@@ -554,10 +701,19 @@ index c95db17..d46ffbc 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7e0f3c5..01dac5e 100644
+index 7e0f3c5..cfc8d6a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -1410,6 +1410,12 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
+@@ -19,6 +19,8 @@
+ #include <CommonCrypto/CommonDigest.h>
+ #include <dlfcn.h>
+ #include <mach/mach.h>
++#include <libkern/OSCacheControl.h>
++#include <ptrauth.h>
+ #if __has_include(<IOKit/IOKitLib.h>)
+ #include <IOKit/IOKitLib.h>
+ #else
+@@ -1410,6 +1412,12 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
  // Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
  // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
  // blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
@@ -570,7 +726,7 @@ index 7e0f3c5..01dac5e 100644
  static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
      const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
      if (e != nullptr && e[0] != '\0') {
-@@ -1701,7 +1707,8 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
+@@ -1701,7 +1709,8 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
  static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
                                                      uint32_t *outPerItem,
                                                      uint32_t *outPerSp,
@@ -580,7 +736,7 @@ index 7e0f3c5..01dac5e 100644
      if (rawBytes == 0u) {
          if (outPerItem) *outPerItem = 0u;
          if (outPerSp) *outPerSp = 0u;
-@@ -1723,7 +1730,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+@@ -1723,7 +1732,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
          return NO;
      }
      const uint32_t perSp = (uint32_t)perSp64;
@@ -590,7 +746,60 @@ index 7e0f3c5..01dac5e 100644
      // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
      // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
      // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
-@@ -3471,6 +3479,13 @@ static void nm_v2_apply_hud_to_metal_layer(id layerObj) {
+@@ -3284,6 +3294,52 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+ static void nm_v2_ws_register_queue(id queue);
+ static void nm_v2_ws_drain_pending_submits(void);
+ 
++#if !TARGET_OS_OSX
++// fb-bgra=1 on iOS 26.5.2 (23F84): IOMFBDisplay::framebuffer_pixel_format takes 'RGhA' while CADeviceIsVirtualized is set
++// (vmm-present), and the display kext then converts and copies every frame on the CPU. NOP that one branch, as the board's
++// text_fixups do on sheng and fuxi, so the render server draws 8-bit BGRA that the display fetches itself. The word is
++// checked first: another QuartzCore is left alone. Returns 0 when the branch is patched.
++static int nm_v2_patch_framebuffer_branch_23F84(void) {
++    char build[32] = {};
++    size_t size = sizeof(build) - 1;
++    if (sysctlbyname("kern.osversion", build, &size, nullptr, 0) != 0 || strcmp(build, "23F84") != 0) return 1;
++    void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart");
++    if (!start) return 2;
++    const uintptr_t slide =
++        (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer) - (uintptr_t)0x184140ff4ULL;
++    const uintptr_t site = (uintptr_t)0x183ef7958ULL + slide;
++    uint32_t word = 0;
++    vm_size_t got = 0;
++    if (vm_read_overwrite(mach_task_self(), site, sizeof(word), (vm_address_t)&word, &got) != KERN_SUCCESS ||
++        got != sizeof(word)) {
++        return 3;
++    }
++    const uint32_t nop = 0xd503201fu;
++    if (word == nop) return 0;
++    if (word != 0x37000608u) return 4;  // tbnz w8, #0 on is_virtualized
++    const vm_address_t page = site & ~(uintptr_t)(vm_page_size - 1);
++    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
++                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
++        return 5;
++    }
++    const bool wrote = vm_write(mach_task_self(), site, (vm_offset_t)&nop, sizeof(nop)) == KERN_SUCCESS;
++    const bool restored = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
++                                     VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS;
++    sys_icache_invalidate((void *)site, sizeof(nop));
++    return !wrote ? 6 : !restored ? 7 : 0;
++}
++
++__attribute__((constructor)) static void nm_v2_init_framebuffer_format(void) {
++    if (strcmp(getprogname(), "backboardd") != 0 || !nm_v2_bootarg_set("fb-bgra=1")) return;
++    // The panel is SDR: hold the headroom at 1 and keep every half-float framebuffer reason off.
++    setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
++    setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
++    setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
++    const int rc = nm_v2_patch_framebuffer_branch_23F84();
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: 8-bit BGRA framebuffer %{public}s (rc %d)", rc == 0 ? "on" : "NOT set", rc);
++}
++#endif
++
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     if (!nm_v2_is_compositor_name(getprogname())) return;
+ 
+@@ -3471,6 +3527,13 @@ static void nm_v2_apply_hud_to_metal_layer(id layerObj) {
      }
  }
  
@@ -604,7 +813,7 @@ index 7e0f3c5..01dac5e 100644
  __attribute__((constructor)) static void nm_v2_init_ios_game_metal_hud(void) {
      @autoreleasepool {
          if (!nm_v2_is_ios_game_app()) return;
-@@ -13863,6 +13878,20 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+@@ -13863,6 +13926,20 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
            linearBytesPerImage:(NSUInteger)linearBytesPerImage;
  @end
  
@@ -625,7 +834,25 @@ index 7e0f3c5..01dac5e 100644
  @implementation NMV2LinearTextureLayout
  + (void)load {
      Protocol *p = objc_getProtocol("MTLTextureLayout");
-@@ -20542,6 +20571,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -13954,11 +14031,12 @@ - (void)_copyDirection:(BOOL)linearToTexture
+     const NSUInteger lw = (_width >> textureLevel) ? (_width >> textureLevel) : 1u;
+     const NSUInteger lh = (_height >> textureLevel) ? (_height >> textureLevel) : 1u;
+     const NSUInteger ld = _is3D ? ((_depth >> textureLevel) ? (_depth >> textureLevel) : 1u) : 1u;
+-    if (textureRegion.origin.x > lw || textureRegion.size.width > lw - textureRegion.origin.x ||
+-        textureRegion.origin.y > lh || textureRegion.size.height > lh - textureRegion.origin.y ||
+-        textureRegion.origin.z > ld || textureRegion.size.depth > ld - textureRegion.origin.z) {
+-        return;
+-    }
++    if (textureRegion.origin.x >= lw || textureRegion.origin.y >= lh || textureRegion.origin.z >= ld) return;
++    // CoreUI (CUIATECompressedDataFromBuffer) copies one block row at a time and always passes the whole block's height, so
++    // the last row of an 87-pixel-high ASTC 4x4 image ends past the level: clip it, never drop it.
++    textureRegion.size.width = std::min<NSUInteger>(textureRegion.size.width, lw - textureRegion.origin.x);
++    textureRegion.size.height = std::min<NSUInteger>(textureRegion.size.height, lh - textureRegion.origin.y);
++    textureRegion.size.depth = std::min<NSUInteger>(textureRegion.size.depth, ld - textureRegion.origin.z);
+     if (textureRegion.size.width == 0u || textureRegion.size.height == 0u || textureRegion.size.depth == 0u) {
+         return;
+     }
+@@ -20542,6 +20620,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
              ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
          const BOOL wantUbwc =
              !sDisableHeapUbwc && !isSmallHeapRt &&
@@ -633,7 +860,7 @@ index 7e0f3c5..01dac5e 100644
              ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
               (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
          if (wantUbwc) {
-@@ -44176,6 +44206,7 @@ - (id)_deviceWrapper {
+@@ -44176,6 +44255,7 @@ - (id)_deviceWrapper {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -641,7 +868,7 @@ index 7e0f3c5..01dac5e 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -44224,6 +44255,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
+@@ -44224,6 +44304,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -649,7 +876,7 @@ index 7e0f3c5..01dac5e 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -44251,6 +44283,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+@@ -44251,6 +44332,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -657,7 +884,7 @@ index 7e0f3c5..01dac5e 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-@@ -45548,6 +45581,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -45548,6 +45630,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
@@ -665,7 +892,7 @@ index 7e0f3c5..01dac5e 100644
          (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
          mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-@@ -48132,6 +48166,48 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -48132,6 +48215,48 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
                                       length:(NSUInteger)length
                                   descriptor:(MTLTextureDescriptor *)desc
                                  deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
@@ -714,7 +941,7 @@ index 7e0f3c5..01dac5e 100644
      if (!bytes || length == 0 || !desc || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
          nm_v2_oslog_err("newTexNoCopy -> nil (invalid_args bytes=%p len=%lu fmt=%lu %lux%lu)",
                          bytes, (unsigned long)length,
-@@ -48663,7 +48739,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+@@ -48663,7 +48788,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
      }
      const size_t sz = (size_t)st.st_size;
      struct statfs sfs{};
@@ -724,7 +951,7 @@ index 7e0f3c5..01dac5e 100644
      if (roMount) {
          void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
          close(fd);
-@@ -50685,8 +50762,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50685,8 +50811,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
  
  static const char *nm_v2_compiler_rev_str(void) {
  #if NM_V2_HAS_AIR_COMPILER
@@ -734,13 +961,13 @@ index 7e0f3c5..01dac5e 100644
 +    // nm_air_compiler_revision() and stays valid.
 +    static const std::string rev = []() {
 +        const char *base = nm_air_compiler_revision();
-+        return std::string(base ? base : "air-to-nir-v2") + "+pm4.2";
++        return std::string(base ? base : "air-to-nir-v2") + "+pm4.3";
 +    }();
 +    return rev.c_str();
  #else
      return "nm-v2-no-air";
  #endif
-@@ -50996,7 +51078,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50996,7 +51127,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
      uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
      if (fn->_pvtmemSizeBytes > 0u) {
          uint64_t pvtTotalBo = 0ULL;
@@ -749,7 +976,7 @@ index 7e0f3c5..01dac5e 100644
              if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
              return nil;
          }
-@@ -51950,7 +52032,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51950,7 +52081,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (vsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -758,7 +985,7 @@ index 7e0f3c5..01dac5e 100644
              !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -51965,7 +52047,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51965,7 +52096,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (fsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -767,7 +994,7 @@ index 7e0f3c5..01dac5e 100644
              !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -53275,14 +53357,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+@@ -53275,14 +53406,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
      sp.lod_min_clamp = 0.0f;
      sp.lod_max_clamp = 1000.0f;
      if (descriptor) {
@@ -858,6 +1085,42 @@ index a5be5f6..bcd34d5 100644
          * tile_align_h;
      let mut best_w = 0u32;
      let mut best_h = 0u32;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index f165a26..28b7c7c 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -285,6 +285,7 @@ unsafe extern "C" {
+     ) -> i32;
+     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
+     fn nm_pm4_a740_compile_pso_draw_state(
++        chip_id: u32,
+         pl: *const native_metal_schema::NmRenderPipelinePayload,
+         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+@@ -294,6 +295,7 @@ unsafe extern "C" {
+         out_word_count: *mut u32,
+     ) -> i32;
+     fn nm_pm4_a740_compile_pso_draw_state_binning(
++        chip_id: u32,
+         pl: *const native_metal_schema::NmRenderPipelinePayload,
+         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+@@ -5401,6 +5403,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+         {
+             let st = unsafe {
+                 nm_pm4_a740_compile_pso_draw_state(
++                    d.chip_id,
+                     &pso_pl,
+                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+@@ -5490,6 +5493,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
+         {
+             let st = unsafe {
+                 nm_pm4_a740_compile_pso_draw_state_binning(
++                    d.chip_id,
+                     &pso_pl,
+                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
 diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
 index c3a4ab8..cf7436c 100644
 --- a/schema/include/native_metal/resource_contract.h

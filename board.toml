@@ -133,6 +133,15 @@ panic_screen = true
 # "failed to find the main CADisplay" (gpum15, 2026-11-22).
 kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "amfi_get_out_of_my_way=1", "log=1", "data-persist=2", "smp=1", "armcpu-spi-ipi=0", "offline-key-events=1", "sheng-aks=1", "offline-hid-input=1", "offline-hid-home=1", "sheng-touch=4", "touch-hid=1", "native-ufs-wb=0", "sheng-buttons=1", "cpufreq=4", "armcpu-edge=1", "zeus-usb=1", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-phase=4", "vsync=60", "zeus-usbeth=2", "zeusacm=1", "owner-staged-apps=1", "migration-done=1", "cryptex-os=1", "armcpu-self-ipi=0", "gpu-power=8", "gpu-power-delay=5", "gpu-metal=1", "gpu-addon=1", "log-gpu=1", "sheng-fb-gpu=1", "fb-gpu=1", "gpu-level=12", "gpu-bw=9", "gpu-dcvs=1", "fb-size=804x1748", "offline-legacy-unit-scale=2", "dpu-autorefresh=1", "dpu-scanout=2", "fb-bgra=1", "cpufreq-cap=2100", "zeus-bind-enc=7", "zeus-prime=0", "log-live=1", "zeus-top=1", "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0"]
 
+# Signed-text fixups (patches/xnu/native-text-fixup.patch, /chosen/text-fixups; the original bytes must match, so another build is
+# left alone), as sheng and fuxi:
+# 1. dasd -[_APRSMLFreezerRecommendation loadModel] (23F84 +0xba66c): freezer_app_ranking_model.mlmodelc is not in the bundle, and
+#    nil went to +[NSURL fileURLWithPath:], so dasd aborted and restarted for the whole session (gpum89: ~26 crashes). Return with no
+#    model instead; dasd has a heuristic one. fuxi's fix is the same but at another place in 24A446.
+text_fixups = [
+  "dasd,ba66c,fd031daa819b0294f30300aa4b9b0294,829b0294f30300aa4c9b0294f30600b4",
+]
+
 [payload.runtime]
 # Minimal iOS 27 runtime (sheng's [payload.runtime] without display, GPU addon,
 # audio, Wi-Fi or Bluetooth): a first-install Data seed made from the IPSW OS

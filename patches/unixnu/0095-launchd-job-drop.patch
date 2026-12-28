@@ -1,0 +1,66 @@
+--- a/scripts/build-boot-runtime.py	2026-12-29 04:37:01
++++ b/scripts/build-boot-runtime.py	2026-12-29 04:37:01
+@@ -223,8 +223,8 @@
+     return sorted(set(hashes))
+ 
+ 
+-def merge_launchd_cache(source, daemons, destination, job_environment=None, job_overrides=None):
+-    """Add owner jobs and board-selected environment values to the OS launchd cache."""
++def merge_launchd_cache(source, daemons, destination, job_environment=None, job_overrides=None, job_drop=None):
++    """Add owner jobs and board-selected environment values to the OS launchd cache; leave out the jobs of job_drop's labels."""
+     original = plistlib.loads(source.read_bytes())
+     merged = plistlib.loads(source.read_bytes())
+     jobs = merged['LaunchDaemons']
+@@ -238,7 +238,7 @@
+             raise ValueError('OS launchd cache already owns ' + key)
+         jobs[key] = job
+         added.append(key)
+-    if not added and not job_environment and not job_overrides:
++    if not added and not job_environment and not job_overrides and not job_drop:
+         raise ValueError('no owner launchd jobs or selected OS job changes')
+     assert all(merged[key] == value for key, value in original.items() if key != 'LaunchDaemons')
+     assert all(jobs[key] == value for key, value in original['LaunchDaemons'].items())
+@@ -263,6 +263,13 @@
+             if key == 'UserName' and not re.fullmatch('[a-z_][a-z0-9_-]*', value):
+                 raise ValueError('invalid launchd user for ' + label)
+         matches[0].update(changes)
++    # A label may own several jobs (com.apple.CommCenter); all of them go. An unknown label is an error, not a silent no-op.
++    dropped = [key for key, job in original['LaunchDaemons'].items() if job.get('Label') in set(job_drop or [])]
++    missing = set(job_drop or []) - {original['LaunchDaemons'][key].get('Label') for key in dropped}
++    if missing:
++        raise ValueError('launchd_job_drop: not an OS launchd job: ' + ', '.join(sorted(missing)))
++    for key in dropped:
++        del jobs[key]
+     destination.parent.mkdir(parents=True, exist_ok=True)
+     # This dictionary is consumed by launchd's private cached-plist parser.
+     # Use the platform serializer for its binary representation.
+@@ -272,7 +279,8 @@
+     return dict(source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                 output_sha256=hashlib.sha256(destination.read_bytes()).hexdigest(),
+                 original_jobs=len(original['LaunchDaemons']), added_jobs=added,
+-                original_entries_preserved=not job_environment and not job_overrides,
++                dropped_jobs=dropped,
++                original_entries_preserved=not job_environment and not job_overrides and not dropped,
+                 job_environment=job_environment or {}, job_overrides=job_overrides or {}, serializer='Apple plutil binary1')
+ 
+ 
+@@ -645,7 +653,8 @@
+                 with os_mount(request['os_image'], cache_work) as mount:
+                     cache_report = merge_launchd_cache(mount / 'System/Library/xpc/launchd.plist',
+                         merged_daemons, wifi / 'xpc/launchd.plist', request.get('launchd_job_environment'),
+-                        bluetooth_report['launchd_job_overrides'] if bluetooth_report else None)
++                        bluetooth_report['launchd_job_overrides'] if bluetooth_report else None,
++                        request.get('launchd_job_drop'))
+                 cache_report.update(sign_launchd_cache(wifi / 'xpc/launchd.plist', pagesize=pagesize))
+                 extra += ['xpc', wifi / 'xpc']
+                 (out / 'wifi-launchd-cache.json').write_text(json.dumps(cache_report, indent=2) + '\n')
+@@ -668,7 +677,8 @@
+             with os_mount(request['os_image'], cache_work) as mount:
+                 cache_report = merge_launchd_cache(mount / 'System/Library/xpc/launchd.plist',
+                     daemons, cache, request.get('launchd_job_environment'),
+-                    bluetooth_report['launchd_job_overrides'] if bluetooth_report else None)
++                    bluetooth_report['launchd_job_overrides'] if bluetooth_report else None,
++                        request.get('launchd_job_drop'))
+             cache_report.update(sign_launchd_cache(cache, pagesize=pagesize))
+             candidate = work / 'bluetooth-cache-addon.bin'
+             script('addon-add-dir.py', addon, candidate, 'xpc', cache.parent)

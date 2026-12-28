@@ -140,6 +140,14 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
 #    model instead; dasd has a heuristic one. fuxi's fix is the same but at another place in 24A446.
 text_fixups = [
   "dasd,ba66c,fd031daa819b0294f30300aa4b9b0294,829b0294f30300aa4c9b0294f30600b4",
+  # UniXNU-fuxi's dictation fixups at 23F84's addresses. Without speech assets the language check rewrites the dictation preference,
+  # whose notification runs the check again: Spotlight stays at 100 % of a core after the first search.
+  # UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:] (never rewrite the preference)
+  "dyld_shared_cache_arm64e.03,298e508,37010037,09000014",
+  # UIKitCore -[UIDictationController init] (as if dictation were not available)
+  "dyld_shared_cache_arm64e.03,27846c4,e0120034,97000014",
+  # UIKitCore -[UIDictationController postNotificationName:userInfo:] (no UIKeyboardDictationAvailabilityDidChangeNotification)
+  "dyld_shared_cache_arm64e.03,2a36734,40030037,c0160037",
 ]
 
 [payload.runtime]
@@ -155,6 +163,13 @@ data_gib = 4
 skip_setup = true
 gpu_addon = false
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+# OS background services that never start (patches/unixnu/0095): Siri/Shortcuts indexing, generative models and power logging. They
+# keep a core busy for the whole session (BackgroundShortcutRunner, started by siriactionsd: ~95 %). Shortcuts and Siri need them.
+launchd_job_drop = [
+  "com.apple.lskdd", "com.apple.aonsensed", "com.apple.siriactionsd", "com.apple.toolkitd", "com.apple.siriinferenced",
+  "com.apple.modelcatalogd", "com.apple.generativeexperiencesd", "com.apple.intelligenceflowd", "com.apple.PerfPowerServices",
+  "com.apple.PerfPowerServicesExtended",
+]
 
 [payload.install]
 # sheng: the menu entry that creates the persistent Data store. A store window without this seed's header is

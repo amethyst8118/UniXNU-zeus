@@ -9,8 +9,15 @@
 // says whether the panel switched, apart from how many frames the controller sends. The ways are tried in turn: the four packets, the whole
 // device-tree sequence, the whole sequence in low-power signalling.
 //
+// gpum94: the first way works, the tear pin went from 60.65 to 121.25 Hz, but the controller sent 62.6 frames a second. A frame may only
+// start within SYNC_THRESH's start window after a tear signal, 4 lines (10 us) as the boot loader sets it, and at 120 Hz the previous frame
+// leaves about 1 ms to be ready for it; a frame that misses the window waits for the next signal. So the window is widened in steps until
+// the frames keep up (Linux widens it too, _get_tearcheck_threshold in sde_encoder_phys_cmd.c), and the smallest that works is kept: the
+// link writes a frame in 7.1 ms and the panel reads it in 8.25 ms, so a write that starts later than the read by up to 1.2 ms overtakes it
+// part way down, which can show as a tear. The final trace tells how late the frames really start.
+//
 // The command FIFO use (no memory, no display SMMU) and the tear-check update follow UniXNU's Xiaomi 12T Pro port (diting, SM8475, the same
-// DSI v2.6: DitingBacklightProtocol.h, DitingPanelTear.h); the second tear setup is QcomDsiDcsDisplay's (fuxi). Both BSD-2-Clause-Patent.
+// DSI v2.6: DitingBacklightProtocol.h, DitingPanelTear.h, BSD-2-Clause-Patent).
 #pragma once
 #include <stdint.h>
 
@@ -33,23 +40,28 @@ enum Error : uint32_t {
     kLinkBusy = 8, kSendTimeout = 9, kSendError = 10, kPanelStayed = 11, kFramesStayed = 12, kNoFrames = 13,
 };
 
-constexpr unsigned kWays = 3, kTearWords = 15;
-struct Way {uint32_t sent, error, tearMilliHz, frameMilliHz, wideMilliHz;};   // packets sent, last send error, the panel, frames, frames with the second tear setup
+constexpr unsigned kWays = 3, kTearWords = 15, kWindows = 5, kEvents = 24;
+// The start windows tried, in lines (2.6 us each at 120 Hz); the first is the boot loader's.
+constexpr uint32_t kWindow[kWindows] = {4, 32, 128, 512, 1024};
+struct Way {uint32_t sent, error, tearMilliHz, frameMilliHz[kWindows];};   // packets sent, last send error, the panel, frames per window
+// What the pin and the link did over 30 ms: each change as us << 2 | tear pin << 1 | link busy.
+struct Trace {uint32_t count, at[kEvents];};
 struct Result {
     uint32_t error, hz, restored;                        // hz: what the panel runs at afterwards; restored: 60 Hz set and confirmed again
     uint32_t frameBefore, tearBefore, pulseUs, busyUs;   // frames and tear signals per second x1000; tear pulse width; link time per frame
     uint32_t frameAfter, tearAfter, way;                 // way: which one worked, from 1
     uint32_t autorefresh, dsiStatus, dsiInterrupt, dsiAck, dsiDma, dsiTrigger;
     uint32_t tear[kTearWords];                           // the tear registers 0x280 .. 0x2b8 as found
+    uint32_t window;                                     // lines, at the end
     Way ways[kWays];
+    Trace slow, fast, final;                             // at 60 Hz, at 120 Hz with the first window, and with the one that worked
 };
 
 // INTF registers (from the interface's base).
-constexpr uint32_t kFrameCount = 0xac, kTearBase = 0x280, kTearCount0 = 0x288, kTearHeight = 0x28c, kTearWrCount = 0x290, kTearInit = 0x294,
-                   kTearThreshold = 0x29c, kTearStart = 0x2a0, kTearRdIrq = 0x2a4, kTearLine = 0x2b0, kAutorefresh = 0x2b4;
+constexpr uint32_t kFrameCount = 0xac, kTearBase = 0x280, kTearCount0 = 0x288, kTearWrCount = 0x290, kTearThreshold = 0x29c, kTearStart = 0x2a0,
+                   kTearLine = 0x2b0, kAutorefresh = 0x2b4;
 constexpr uint32_t kTearPin = 1u << 20, kTearCountMask = 0x7ffffu, kRefreshOn = 1u << 31;
-constexpr uint32_t kHeight = 3200, kTotalLines = 3200 + 24 + 24 + 8;
-constexpr uint32_t kTearSetup[6] = {kTearHeight, kTearWrCount, kTearInit, kTearThreshold, kTearStart, kTearRdIrq};
+constexpr uint32_t kHeight = 3200;
 // The link needs up to 7300 us a frame (qcom,mdss-mdp-transfer-time-us; 7074 measured); a frame period at 120 Hz is 8333 us.
 constexpr uint32_t kMaxBusyUs = 8100;
 
@@ -120,7 +132,7 @@ inline unsigned encode(const Packet &p, unsigned hz, uint32_t (&words)[kMaxWords
 class Switch {
     Io io_;
     Result &r_;
-    uint32_t setup_[6] = {};
+    uint32_t setup_[3] = {};                             // the boot loader's write count, thresholds and start line
     uint32_t dsi(uint32_t at) {return io_.dsiRead(io_.context, at);}
     void dsi(uint32_t at, uint32_t value) {io_.dsiWrite(io_.context, at, value);}
     uint32_t intf(uint32_t at) {return io_.intfRead(io_.context, at);}
@@ -178,6 +190,17 @@ class Switch {
             io_.delayUs(io_.context, 10);
         }
         return best;
+    }
+    void trace(Trace &t) {
+        const uint64_t began = now();
+        uint32_t previous = 4;
+        t.count = 0;
+        for (uint64_t us = 0; us < 30000 && t.count < kEvents; us = (now() - began) / 1000) {
+            const uint32_t state = uint32_t(io_.tearPin(io_.context)) << 1 | ((dsi(kDsiStatus) & kMdpBusy) ? 1u : 0u);
+            if (state != previous) t.at[t.count++] = uint32_t(us) << 2 | state;
+            previous = state;
+            io_.delayUs(io_.context, 2);
+        }
     }
     void clearDone() {dsi(kDsiInterrupt, (dsi(kDsiInterrupt) & kInterruptMasks) | kDmaDone);}
     void snapshot() {r_.dsiStatus = dsi(kDsiStatus); r_.dsiInterrupt = dsi(kDsiInterrupt); r_.dsiAck = dsi(kDsiAck);}
@@ -239,7 +262,8 @@ class Switch {
         return worst;
     }
     // The tear check's line rate. Changed with the pin off and no frame on its way.
-    void setTear(uint32_t count, const uint32_t *setup) {
+    // window 0: the boot loader's setup back.
+    void setTear(uint32_t count, uint32_t window) {
         const uint32_t before = intf(kTearCount0);
         intf(kTearCount0, before & ~kTearPin);
         for (unsigned i = 0; i < 400; ++i) {
@@ -247,7 +271,8 @@ class Switch {
             const uint32_t line = intf(kTearLine) & 0xffffu;
             if (!line || line >= kHeight) break;
         }
-        for (unsigned i = 0; setup && i < 6; ++i) intf(kTearSetup[i], setup[i]);
+        intf(kTearThreshold, window ? (setup_[1] & 0xffff0000u) | window : setup_[1]);
+        intf(kTearWrCount, window ? setup_[2] + window + 1 : setup_[0]);
         intf(kTearCount0, count & ~kTearPin);
         intf(kTearCount0, count);
     }
@@ -268,7 +293,7 @@ public:
         if (hz != 120) return fail(kBadRate);
         r_.autorefresh = intf(kAutorefresh);
         for (unsigned i = 0; i < kTearWords; ++i) r_.tear[i] = intf(kTearBase + 4 * i);
-        for (unsigned i = 0; i < 6; ++i) setup_[i] = intf(kTearSetup[i]);
+        setup_[0] = intf(kTearWrCount); setup_[1] = intf(kTearThreshold); setup_[2] = intf(kTearStart);
         const uint32_t slow = intf(kTearCount0);
         if (dsi(kDsiVersionReg) != kDsiVersion26) return fail(kDsiVersion);
         snapshot();
@@ -286,8 +311,8 @@ public:
         if (count < 88 || count > 110) return fail(kTearCount);
         if (!r_.busyUs || r_.busyUs > kMaxBusyUs) return fail(kLinkTooSlow);
         const uint32_t fast = (slow & ~kTearCountMask) | count / 2;
-        // fuxi's setup for 120 Hz with this panel's lines, in kTearSetup's order.
-        const uint32_t wide[6] = {kTotalLines * 2, kHeight + 5, kHeight, (4u << 16) | 4u, kHeight, kHeight + 1};
+        if (setup_[2] != kHeight || (setup_[1] & 0xffffu) != kWindow[0]) return fail(kTearCount);
+        trace(r_.slow);
 
         uint32_t error = kPanelStayed;
         for (unsigned n = 0; n < kWays; ++n) {
@@ -297,15 +322,19 @@ public:
             w.tearMilliHz = tears();
             // A readable pin that still says 60: the panel did not take it. No signal on the pin before either: the frames decide.
             if (r_.tearBefore && !near(w.tearMilliHz, 120)) continue;
-            setTear(fast, nullptr);
-            w.frameMilliHz = frames();
-            if (near(w.frameMilliHz, 120)) return done(n + 1, w.frameMilliHz, w.tearMilliHz);
-            if (r_.tearBefore) {
-                setTear(fast, wide);
-                w.wideMilliHz = frames();
-                if (near(w.wideMilliHz, 120)) return done(n + 1, w.wideMilliHz, w.tearMilliHz);
+            for (unsigned k = 0; k < kWindows; ++k) {
+                setTear(fast, kWindow[k]);
+                io_.sleepMs(io_.context, 20);
+                w.frameMilliHz[k] = frames();
+                if (near(w.frameMilliHz[k], 120)) {
+                    r_.window = kWindow[k];
+                    trace(r_.final);
+                    return done(n + 1, w.frameMilliHz[k], w.tearMilliHz);
+                }
+                if (!k) trace(r_.fast);
+                if (!r_.tearBefore) break;
             }
-            setTear(slow, setup_);
+            setTear(slow, 0);
             if (r_.tearBefore) {error = kFramesStayed; break;}                          // the panel is there: no other command helps
         }
         if (error != kSendTimeout) {

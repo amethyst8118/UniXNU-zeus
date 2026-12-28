@@ -12,10 +12,19 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
+#include <kern/clock.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void sheng_als_hid_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsHidService.cpp") __attribute__((weak_import));
+extern "C" IOService *sheng_als_hid_allocate(void) __attribute__((weak_import));
+#endif
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -110,9 +119,15 @@ static void appendProperty(IORegistryEntry *driver,const char *key,const char *l
     native_hid_input_props[used]=0;
 }
 static bool hasDigitizerPair(IORegistryEntry *driver) {
-    OSNumber *page=OSDynamicCast(OSNumber,driver->getProperty("PrimaryUsagePage"));
-    OSNumber *usage=OSDynamicCast(OSNumber,driver->getProperty("PrimaryUsage"));
-    return page && usage && page->unsigned32BitValue()==0x0d && usage->unsigned32BitValue()==4;
+    // The event driver can replace either property while this thread reads it.
+    OSObject *pageValue=driver->copyProperty("PrimaryUsagePage");
+    OSObject *usageValue=driver->copyProperty("PrimaryUsage");
+    OSNumber *page=OSDynamicCast(OSNumber,pageValue);
+    OSNumber *usage=OSDynamicCast(OSNumber,usageValue);
+    bool paired=page && usage && page->unsigned32BitValue()==0x0d && usage->unsigned32BitValue()==4;
+    OSSafeReleaseNULL(usageValue);
+    OSSafeReleaseNULL(pageValue);
+    return paired;
 }
 static void publishDigitizer(IORegistryEntry *driver) {
     driver->setProperty("Built-In",kOSBooleanTrue);driver->setProperty("DisplayIntegrated",kOSBooleanTrue);
@@ -174,6 +189,28 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
 // the kernel's data segment).
 volatile uint64_t *native_touch_report_ring;
 volatile uint32_t native_touch_report_count;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+static volatile uint64_t gHidLastUserActivityMs;
+static void hidTickleUserActivity(void) {
+    if (&native_keyboard_lid_closed && __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u) return;
+    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowMs = ns / 1000000ull;
+    const uint64_t stamped = nowMs ? nowMs : 1ull;
+    uint64_t prev = __atomic_load_n(&gHidLastUserActivityMs, __ATOMIC_ACQUIRE);
+    if (prev && stamped >= prev && stamped - prev < 3000ull) return;
+    if (!__atomic_compare_exchange_n(&gHidLastUserActivityMs, &prev, stamped, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        IOService *src = reinterpret_cast<IOService *>(static_cast<uintptr_t>(native_hid_input_object));
+        root->requestUserActive(src ? src : static_cast<IOService *>(root), "sheng hid");
+    }
+}
+#endif
 void native_hid_input_observed(unsigned event,int result) {
     if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
     if(event==6 && native_touch_report_ring) {
@@ -181,6 +218,9 @@ void native_hid_input_observed(unsigned event,int result) {
         native_touch_report_ring[n&65535]=mach_absolute_time();
         native_touch_report_count=n+1;
     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (result == 0 && (event == 5 || event == 6)) hidTickleUserActivity();
+#endif
 }
 __attribute__((noinline)) void native_hid_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 void native_hid_input_probe(void) {
@@ -222,24 +262,59 @@ void native_hid_input_probe(void) {
                         if(attached)device->detach(resource);
                         OSSafeReleaseNULL(device);native_hid_input_object=0;
                     }
-                    if(started) {
-                        thread_t guard=nullptr;
-                        if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
-                    }
                     unsigned touchHid=0;
                     unsigned split=0;
-                    PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
-                    if(started && split==1 && PE_parse_boot_argn("sheng-touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    split=1;
+#endif
+                    PE_parse_boot_argn("touch-split",&split,sizeof(split));
+                    if(started && split==1 && PE_parse_boot_argn("touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
                         // Separate digitizer service (primary usage Digitizer/Touch Screen, Built-In).
                         IOService *touch=native_hid_touch_allocate();
                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
                     }
+                    if(started && split!=1) {
+                        thread_t guard=nullptr;
+                        if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
+                    }
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+                    unsigned buttons = 0;
+                    if (started && native_hid_power_key_allocate &&
+                        PE_parse_boot_argn("buttons", &buttons, sizeof buttons) && buttons == 1) {
+                        // Dedicated Consumer Control (0x0C/0x01) power/volume key HID service for iPadOS 27.
+                        IOService *powerKey = native_hid_power_key_allocate();
+                        const bool pkAttached = powerKey && powerKey->metaCast("IOHIDDevice") && powerKey->init() && powerKey->attach(resource);
+                        if (!pkAttached || !powerKey->start(resource)) {
+                            if (pkAttached) powerKey->detach(resource);
+                            OSSafeReleaseNULL(powerKey);
+                        }
+                    }
+#endif
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.
                 }
             }
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        unsigned alsMode = 0;
+        if (resource && native_hid_class_sizes[2] == 200 &&
+            &sheng_als_hid_static_init && &sheng_als_hid_allocate &&
+            PE_parse_boot_argn("als", &alsMode, sizeof(alsMode)) && alsMode != 0) {
+            void *alsHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (alsHandle) {
+                sheng_als_hid_static_init();
+                if (OSMetaClass::postModLoad(alsHandle) == 0) {
+                    IOService *als = sheng_als_hid_allocate();
+                    const bool alsAttached = als && als->metaCast("IOHIDEventService") && als->init() && als->attach(resource);
+                    if (!alsAttached || !als->start(resource)) {
+                        if (alsAttached) als->detach(resource);
+                        OSSafeReleaseNULL(als);
+                    }
+                }
+            }
+        }
+#endif
         OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);
     }
     native_hid_stage=3;native_hid_checkpoint();

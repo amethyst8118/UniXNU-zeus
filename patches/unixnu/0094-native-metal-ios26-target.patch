@@ -1,0 +1,39 @@
+Zeus: NativeMetal bundle for iOS 26 (arm64e, 4 KiB pages), next to upstream's ios27 target.
+--- a/scripts/build-native-metal-plugin.py
++++ b/scripts/build-native-metal-plugin.py
+@@ -79,6 +79,17 @@
+         'default_out': ROOT / 'build/native-metal-plugin-ios27/NativeAdrenoMetal.bundle',
+         'default_mesa': ROOT / 'build/mesa-tu-ios27',
+         'default_work': ROOT / 'build/native-metal-v2-work-ios27',
++        'macos': False,
++    },
++    'ios26': {
++        'sdk': 'iphoneos',
++        'triple': 'arm64e-apple-ios26.0',
++        'rust_triple': 'arm64e-apple-ios',
++        'deploy_env': 'IPHONEOS_DEPLOYMENT_TARGET',
++        'deploy_ver': '26.0',
++        'default_out': ROOT / 'build/native-metal-plugin-ios26/NativeAdrenoMetal.bundle',
++        'default_mesa': ROOT / 'build/mesa-tu-ios26',
++        'default_work': ROOT / 'build/native-metal-v2-work-ios26',
+         'macos': False,
+     },
+ }
+@@ -1086,7 +1097,7 @@
+     if tcfg['macos']:
+         plist_doc['LSMinimumSystemVersion'] = '27.0'
+     else:
+-        plist_doc['MinimumOSVersion'] = '27.0'
++        plist_doc['MinimumOSVersion'] = tcfg['deploy_ver']
+     (contents_dir / 'Info.plist').write_bytes(plistlib.dumps(plist_doc, fmt=plistlib.FMT_XML))
+ 
+     effective_air_tar = air_cache_tar
+@@ -1174,7 +1185,7 @@
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument('--target', choices=('macos27', 'ios27'), default=DEFAULT_TARGET,
++    parser.add_argument('--target', choices=('macos27', 'ios26', 'ios27'), default=DEFAULT_TARGET,
+                         help='Target OS ABI for NativeAdrenoMetal.bundle (macos27 or ios27)')
+     parser.add_argument('--source', type=Path, default=DEFAULT_SOURCE,
+                         help='Path to NativeMetal repository checkout (default: $NATIVE_METAL_DIR or drivers/NativeMetal)')

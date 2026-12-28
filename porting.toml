@@ -17,22 +17,22 @@ paths = [
     "profiles/**",
     ".github/**",
     ".gitignore",
-    "scripts/install-os-profile.sh",
+    "os-profiles/ios-27.0.1-24A446/profile.toml",
     "scripts/build-cupid-dtb.sh",
     "notes/**",
 ]
 inputs = [
     "SM8450 SoC source pin; iPhone-flavoured iOS 27.0.1 build 24A446 profile; cupid defconfig and device tree.",
-    "UniXNU main does not ship an iPhone OS profile: this repository carries profiles/os/ios-27.0.1-24A446 and installs it into the checkout.",
+    "UniXNU main does not ship an iPhone OS profile: this repository carries os-profiles/ios-27.0.1-24A446, which UniXNU reads from the device repository.",
 ]
 configuration = [
     "board.os_profile = ios-27.0.1-24A446; board.soc = SM8450; board.soc_source = sm8450; schema_version = 2.",
-    "profiles/os/ios-27.0.1-24A446 is the iPhone17,2 (D94AP) 24A446 profile with the upstream XnuPrelink 24A446 fixture retargeted to the iPhone collection. It is the only OS profile in this repository.",
+    "os-profiles/ios-27.0.1-24A446 is the iPhone17,2 (D94AP) 24A446 profile with the upstream XnuPrelink 24A446 fixture retargeted to the iPhone collection. It is the only OS profile in this repository.",
     "NOT the shipped ipados-27.0.1-24A446 profile: different IPSW, original kexts and ADT identity.",
 ]
 procedure = [
     "Read https://unixnu.com/porting/device-repository and https://unixnu.com/porting/records.",
-    "Run scripts/install-os-profile.sh ../UniXNU to install the iPhone 27 profile into the UniXNU checkout.",
+    "UniXNU resolves the iPhone 27 profile from os-profiles/ of this repository; nothing is installed.",
     "Run ./unixnu defconfig cupid_ios27_defconfig -D ../UniXNU-cupid, ./unixnu fetch -D ../UniXNU-cupid, ./unixnu status --json -D ../UniXNU-cupid.",
     "Run .github/workflows/userdata.yml on a macOS runner to build the iOS 27 userdata image; download the chunks and flash it with fastboot flash userdata.",
 ]
@@ -50,7 +50,7 @@ findings = [
     "The payload step passes --uefi ../uefi-cupid: panic_screen=true needs Mu-Silicium FrameBufferSerialPortLib/Font.h; without it patch-xnu-entry-probe.py aborts before writing the volume.",
     "notes/first-boot-2026-11-07.md is the first device boot result: fastboot accepted the image but the screen stayed black, traced to the FD base 0xA7100000 versus the stock UEFI ELF window at 0xA7000000 size 0x2A2000.",
     "notes/first-uefi-boot-2026-11-07.md records the first successful UEFI boot: header v4 reaches BootShim and the UniXNU menu on cupid; the payload volume is not published (no SimpleFileSystem), so the menu falls back to BDS.",
-    "The workflow applies patches/darwinboot/0001 inside the DarwinBoot submodule after the kernel step has fetched it, so the firmware build sees the window diagnostics.",
+    "The workflow applies patches/components/DarwinBoot/0001 inside the DarwinBoot submodule after the kernel step has fetched it, so the firmware build sees the window diagnostics.",
     "notes/pac-trap-2026-11-07.md records the first XNU start and the Gunyah trap on the EL1 PAC key write; the next image disables the key-programming block.",
     "The panic instruction was decoded as 0xd51be228 (msr CNTP_CTL_EL0), not PAC: the screen wrapped instr=d5 onto the next line. The timer is the current blocker; the record was corrected.",
     "The macOS workflow uploads cupid-native-symbols (unstripped native kernel, kernel.json and kernel.map.json) so an unmatched target can be reviewed against real symbols offline.",
@@ -589,7 +589,7 @@ findings = [
     "The board package still carries the host-tested UFS transport model (Sm8450UfsHci.h); it does not enter the kernel archive, so the EDK II package step is unchanged.",
     "patches/unixnu/0001-patch-xnu-entry-probe-skip-nm-headers.patch is required for payload: the upstream parser crashed on a three-token nm header line (int(Symbols)) while reading the prelinked kernel.",
     "patches/unixnu/0002-ramdisk-find-fat-in-initrd.patch makes UniXNURamDiskDxe scan up to 256 MiB of the initrd, log the first two words at every 16 MiB boundary, and, if the 512-byte walk finds no boot sector, search byte-wise for the CUPIDESP volume label and derive the FAT start from offset 71. cupid v4 ABL publishes 0xBC8BE00 bytes starting with an LZ4 vendor ramdisk; 64 MiB and 256 MiB sector walks found no FAT although the bulk data is present.",
-    "patches/darwinboot/0001-darwinboot-log-window-failure.patch prints NO WINDOW and the FREE runs to the console; owned_memory_size was lowered to 0x80000000 so a 2 GiB run can satisfy the kernel window while the log reports the real largest run.",
+    "patches/components/DarwinBoot/0001-darwinboot-log-window-failure.patch prints NO WINDOW and the FREE runs to the console; owned_memory_size was lowered to 0x80000000 so a 2 GiB run can satisfy the kernel window while the log reports the real largest run.",
     "patches/xnu/timers-avoid-trapped-physical-timer.patch removes the precautionary CNTP_CTL_EL0 write in _enable_virtual_timer; Gunyah traps EL1 physical-timer access. It is the only device XNU series entry after the pivot.",
     "The iOS 27 reviewed-symbol fixture (30 shims), the PAC key-write skip and the report-registers probe were removed: the iPhone 26 kernel is the same XNU major/minor as the source, so prelink must pair natively and --allow-missing/--fileset-reference are gone.",
     "The 13432-only shims (corecrypto wrappers, AppleM2 clock/property, AppleImage4 flags/gates, sandbox checks, AppleARMPlatform lookup and the AMFI DRBG initializer) are not part of the iOS 26 build; they were responses to the 24A446 source mismatch.",

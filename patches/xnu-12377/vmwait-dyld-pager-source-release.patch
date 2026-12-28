@@ -1,11 +1,3 @@
-Ported from UniXNU-sheng (c8f92b2, patches/xnu-12377/vmwait-dyld-pager-source-release.patch), unchanged below. In zeus the
-dyld pager's 16 KiB fixup assembly comes from zeus-sheng-kernel-fixes.patch, which this patch must follow.
-
-On zeus this was the intermittent Apple-logo stall (about 1 boot in 4, more with the R2507 plug-in): securityd's startup
-threads all sat in data aborts (esr 0x92000007) on two 16 KiB pages of its own __DATA, a copy-on-write region backed by the
-dyld pager (gpum54 #ustf: shadow depth 2, external pager, share mode COW, tag 0). Its clients (apsd, identityservicesd,
-liveactivitiesd) then waited on securityd, and SpringBoard's main thread waited on them.
-
 The dyld pager releases its source page before it reads the other parts of a 16 KiB fixup page.
 
 On a 4 KiB kernel a 16 KiB chained-fixup page is assembled from four source pages: the part being paged in, already

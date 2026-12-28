@@ -1,23 +1,24 @@
+# From UniXNU-sheng (patches/from-sheng.toml), unedited: "zeus-upstream.py sheng" keeps them current.
 source-storage-runtime.patch
-zeus-panic-after.patch
-zeus-owner-cache-diag.patch
-zeus-initproc-crash.patch
-zeus-sheng-kernel-fixes.patch
-zeus-dyld-pager-source-release.patch
+zzzz-sheng-ipados27-bringup.patch
+vmwait-dyld-pager-source-release.patch
+zzye-sheng-cpu-idle.patch
+zzyf-sheng-amp.patch
+zzzzzzzzzzz-sheng-edge-matrix.patch
+sheng-platform-sleep.patch
+sheng-psci-idle.patch
+# SM8450: secondary cores, caches, memory above the first bank.
 zeus-smp-poc-cleans.patch
 zeus-smp-kernel-clean.patch
 zeus-no-bulk-setway.patch
-zeus-migration-rerun.patch
-zzye-sheng-cpu-idle.patch
-zzyf-sheng-amp.patch
 zeus-pmap-extra-dram.patch
-gpupool-device-pager-close.patch
+uke-idle-timer-rearm.patch
+# iOS 26 userland from a Data seed.
+zeus-migration-rerun.patch
 zeus-launchd-cache-overlay.patch
 zeus-staged-union.patch
-zeus-getattrlist-diag.patch
-uke-idle-timer-rearm.patch
-zzzzzzzzzzz-sheng-edge-matrix.patch
-zeus-kcost.patch
+# GPU memory pool, encoder thread placement.
+gpupool-device-pager-close.patch
 zeus-bind-enc.patch
-sheng-platform-sleep.patch
-sheng-psci-idle.patch
+# What launchd died of.
+zeus-initproc-crash.patch

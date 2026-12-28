@@ -193,7 +193,7 @@ extern volatile uint32_t native_adreno_stall_mem[59] __attribute__((weak_import)
 extern volatile uint32_t native_adreno_stall_find[14] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall_hang __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall_fault[32] __attribute__((weak_import));
-// patches/adreno740/0003: where each of the four newest faulting snapshots' address lies (NativeAdrenoSubmit.cpp, noteFaultWhere).
+// patches/components/Adreno740/0003: where each of the four newest faulting snapshots' address lies (NativeAdrenoSubmit.cpp, noteFaultWhere).
 extern volatile uint64_t native_adreno_fault_where[4][16] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fault_where_count __attribute__((weak_import));
 extern volatile uint32_t native_adreno_unstick[15] __attribute__((weak_import));
@@ -1449,7 +1449,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_adreno_recovery_fault ? native_adreno_recovery_fault[3] : 0, &native_adreno_recovery_fault ? native_adreno_recovery_fault[2] : 0,
              &native_adreno_recovery_fault ? native_adreno_recovery_fault[4] : 0);
     at = put(out, at, cap, row, sizeof row);
-    // patches/adreno740/0004: hang-check looks that found a latched fault (50 ms apart) and hangs declared at once for it.
+    // patches/components/Adreno740/0004: hang-check looks that found a latched fault (50 ms apart) and hangs declared at once for it.
     if (&native_adreno_fault_fast && native_adreno_fault_fast[0]) {
       snprintf(row, sizeof row, "[gpu fault fast] looks %u hangs %u", native_adreno_fault_fast[0], native_adreno_fault_fast[1]);
       at = put(out, at, cap, row, sizeof row);
@@ -2028,7 +2028,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
     at = put(out, at, cap, row, sizeof row);
   }
-  // fb-render (patches/gopframebuffer/0002): the size the compositor draws and the pipes' scalers that stretch it to the panel.
+  // fb-render (patches/components/GopFramebuffer/0002): the size the compositor draws and the pipes' scalers that stretch it to the panel.
   if (log_display_on && &native_legacy_scale && native_legacy_scale[0]) {
     char row[200];
     const volatile uint32_t *s = native_legacy_scale;
@@ -2520,7 +2520,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
   }
-  // Each faulting hang's address against the job VM's live mappings and the unmap log (patches/adreno740/0003), newest first:
+  // Each faulting hang's address against the job VM's live mappings and the unmap log (patches/components/Adreno740/0003), newest first:
   // bank/job/table TTBR0 (bank != job: the GPU walked another process's table), live handle at FAR, the nearest mapping below FAR,
   // and the newest unmap over FAR with how long before the snapshot it was (VM clock) and the job's submission time (ring clock).
   if (log_gpu_on && &native_adreno_fault_where_count && native_adreno_fault_where_count) {

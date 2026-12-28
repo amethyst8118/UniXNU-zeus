@@ -127,7 +127,7 @@ jobs:
 
       - name: Install the iOS 27 profile
         working-directory: device
-        run: scripts/install-os-profile.sh ../UniXNU
+        run: true   # UniXNU reads os-profiles/ of this repository
 
       - name: Resolve the configuration
         id: status
@@ -229,7 +229,7 @@ jobs:
         working-directory: UniXNU
         run: |
           git -C drivers/DarwinBoot apply \
-            "$GITHUB_WORKSPACE/device/patches/darwinboot/0001-darwinboot-log-window-failure.patch"
+            "$GITHUB_WORKSPACE/device/patches/components/DarwinBoot/0001-zeus-window-log.patch"
 
       - name: Build the package
         id: package

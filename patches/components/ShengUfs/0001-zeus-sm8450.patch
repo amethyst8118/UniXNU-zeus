@@ -1,0 +1,428 @@
+zeus: SM8450 (waipio) in place of SM8550: the GCC window of the UFS clocks, UFS stream 0xe0, display streams 0x2800/0x2802, compatible
+names, dword-sized volatile descriptor writes (merged stores fault on SM8450's write-combined list), one panic slot per panicking thread,
+unverified root windows, and RamBlock's scatter read (upstream has its own from 1a86531 on).
+--- a/GccUfs.h
++++ b/GccUfs.h
+@@ -1,32 +1,27 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// SM8550 GCC registers used by UFS, transcribed as facts from the public
+-// Linux gcc-sm8550.c clock driver. No write is performed by NativeUfs yet.
++// SM8450 (waipio) GCC registers used by UFS. Transcribed from the public
++// mainline Linux gcc-sm8450.c and the device header
++// UniXNU-sm8450-common/kits/Sm8450Platform/GccUfs.h.
+ #ifndef NATIVE_UFS_GCC_UFS_H
+ #define NATIVE_UFS_GCC_UFS_H
+ 
+-// Physical windows from the sheng board DT (clock-controller@100000, ufshc@1d84000).
+ #define GCC_BASE                      0x00100000ULL
+ #define UFS_HC_BASE                   0x01d84000ULL
+ #define UFS_HC_SIZE                   0x3000ULL
++#define GCC_UFS_WINDOW                0x87000
+ 
+-#define GCC_UFS_PHY_GDSCR             0x77004
+-#define GCC_UFS_MEM_PHY_GDSCR         0x9e000
++#define GCC_UFS_PHY_GDSCR             0x87004
++#define GCC_UFS_PHY_AXI_ENABLE        0x87018
++#define GCC_UFS_PHY_AHB_ENABLE        0x87020
++#define GCC_UFS_PHY_TX_SYMBOL0_ENABLE 0x87024
++#define GCC_UFS_PHY_RX_SYMBOL0_ENABLE 0x87028
++#define GCC_UFS_PHY_UNIPRO_CORE_ENABLE 0x87064
++#define GCC_UFS_PHY_ICE_CORE_ENABLE   0x8706c
++#define GCC_UFS_PHY_PHY_AUX_ENABLE    0x870a4
++#define GCC_UFS_PHY_RX_SYMBOL1_ENABLE 0x870c0
++#define GCC_AGGRE_UFS_PHY_AXI_ENABLE  0x870d4
+ 
+-#define GCC_UFS_PHY_AXI_ENABLE        0x77018
+-#define GCC_UFS_PHY_AHB_ENABLE        0x77024
+-#define GCC_UFS_PHY_TX_SYMBOL0_ENABLE 0x77028
+-#define GCC_UFS_PHY_RX_SYMBOL0_ENABLE 0x7702c
+-#define GCC_UFS_PHY_UNIPRO_CORE_ENABLE 0x77068
+-#define GCC_UFS_PHY_ICE_CORE_ENABLE   0x77074
+-#define GCC_UFS_PHY_PHY_AUX_ENABLE    0x770b0
+-#define GCC_UFS_PHY_RX_SYMBOL1_ENABLE 0x770cc
+-// bus_aggr_clk in the board DT: gcc_aggre_ufs_phy_axi_clk, halt/enable 0x770e4, HW clock gating bit1
+-#define GCC_AGGRE_UFS_PHY_AXI_ENABLE  0x770e4
+-
+ #define GCC_UFS_BRANCH_ENABLE_BIT     0x1U
+ 
+-// gcc_ufs_phy_ahb_clk and gcc_aggre_ufs_phy_axi_clk set hwcg_bit=1 in gcc-sm8550.c, so CLK_OFF=1 on
+-// an idle branch is normal (hardware 2026-10-17 read ahb=80000003).
+-// The reset and RPMh/TCSR/QMP-PHY programming are not represented here: their
+-// semantics are not qualified and NativeUfs must not write them speculatively.
++// SM8450 has no separate UFS_MEM_PHY_GDSC (SM8550's 0x9e000); do not read it.
+ #endif
+--- a/Info.plist
++++ b/Info.plist
+@@ -7,7 +7,7 @@
+   <key>CFBundlePackageType</key><string>KEXT</string>
+   <key>CFBundleVersion</key><string>0.1.0</string>
+   <key>OSBundleRequired</key><string>Root</string>
+-  <key>IOKitPersonalities</key><dict><key>sheng SM8550 UFSHCI</key><dict>
++  <key>IOKitPersonalities</key><dict><key>cupid SM8450 UFSHCI</key><dict>
+     <key>IOClass</key><string>NativeUfs</string>
+     <key>IOProviderClass</key><string>IOPlatformDevice</string>
+     <key>IOProbeScore</key><integer>1000</integer>
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1,6 +1,13 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// Native sheng SM8550 UFS bring-up. Default-off: no MMIO is touched unless
++// Native sheng SM8450 (cupid) UFS bring-up. Default-off: no MMIO is touched unless
+ // native-ufs-probe=1 is present. This is a register probe, not a storage driver.
++/* Cupid bring-up: force unverified root windows until the owner-signed
++ * cupid policy headers exist. */
++#if defined(NATIVE_VERIFIED_BLOCK)
++#undef NATIVE_VERIFIED_BLOCK
++#endif
++#define NATIVE_VERIFIED_BLOCK 0
++
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
+@@ -143,10 +150,10 @@
+   bool match = false;
+   if (data) {
+     const char *text = static_cast<const char *> (data->getBytesNoCopy ());
+-    match = text && contains (text, data->getLength (), "qcom,sm8550-ufshc");
++    match = text && (contains (text, data->getLength (), "qcom,sm8450-ufshc") || contains (text, data->getLength (), "qcom,ufshc"));
+   } else if (string) {
+     const char *text = string->getCStringNoCopy ();
+-    match = text && contains (text, string->getLength (), "qcom,sm8550-ufshc");
++    match = text && (contains (text, string->getLength (), "qcom,sm8450-ufshc") || contains (text, string->getLength (), "qcom,ufshc"));
+   }
+   if (!match) {
+     return nullptr;
+@@ -186,20 +193,18 @@
+ 
+ void NativeUfs::inspect (void)
+ {
+-  OSSharedPtr<IOMemoryMap> gccMap, memPhyMap, hcMap;
+-  uintptr_t gcc = mapPhys (GCC_BASE + 0x77000, 0x1000, gccMap);
+-  uintptr_t memPhy = mapPhys (GCC_BASE + 0x9e000, 0x1000, memPhyMap);
+-  if (!gcc || !memPhy) {
+-    panic ("NATIVE_UFS inspect: GCC map failed gcc=%p memphy=%p", (void *) gcc, (void *) memPhy);
++  OSSharedPtr<IOMemoryMap> gccMap, hcMap;
++  uintptr_t gcc = mapPhys (GCC_BASE + GCC_UFS_WINDOW, 0x1000, gccMap);
++  if (!gcc) {
++    panic ("NATIVE_UFS inspect: GCC map failed gcc=%p", (void *) gcc);
+   }
+-  uint32_t gdsc = read32 (gcc, GCC_UFS_PHY_GDSCR - 0x77000);
+-  uint32_t axi = read32 (gcc, GCC_UFS_PHY_AXI_ENABLE - 0x77000);
+-  uint32_t ahb = read32 (gcc, GCC_UFS_PHY_AHB_ENABLE - 0x77000);
+-  uint32_t unipro = read32 (gcc, GCC_UFS_PHY_UNIPRO_CORE_ENABLE - 0x77000);
+-  uint32_t txs = read32 (gcc, GCC_UFS_PHY_TX_SYMBOL0_ENABLE - 0x77000);
+-  uint32_t rxs = read32 (gcc, GCC_UFS_PHY_RX_SYMBOL0_ENABLE - 0x77000);
+-  uint32_t aux = read32 (gcc, GCC_UFS_PHY_PHY_AUX_ENABLE - 0x77000);
+-  uint32_t memGdsc = read32 (memPhy, 0);
++  uint32_t gdsc = read32 (gcc, GCC_UFS_PHY_GDSCR - GCC_UFS_WINDOW);
++  uint32_t axi = read32 (gcc, GCC_UFS_PHY_AXI_ENABLE - GCC_UFS_WINDOW);
++  uint32_t ahb = read32 (gcc, GCC_UFS_PHY_AHB_ENABLE - GCC_UFS_WINDOW);
++  uint32_t unipro = read32 (gcc, GCC_UFS_PHY_UNIPRO_CORE_ENABLE - GCC_UFS_WINDOW);
++  uint32_t txs = read32 (gcc, GCC_UFS_PHY_TX_SYMBOL0_ENABLE - GCC_UFS_WINDOW);
++  uint32_t rxs = read32 (gcc, GCC_UFS_PHY_RX_SYMBOL0_ENABLE - GCC_UFS_WINDOW);
++  uint32_t aux = read32 (gcc, GCC_UFS_PHY_PHY_AUX_ENABLE - GCC_UFS_WINDOW);
+   // GDSCR bit31 PWR_ON; CBCR bit31 CLK_OFF.
+   bool powered = (gdsc & 0x80000000U) != 0;
+   // Hardware 2026-10-17: AXI running, AHB enabled but CLK_OFF (bit31). With bit1 (HW gating)
+@@ -220,12 +225,12 @@
+     }
+   }
+   panic ("NATIVE_UFS inspect\n"
+-         "gdsc=%08x memphygdsc=%08x\n"
++         "gdsc=%08x\n"
+          "axi=%08x ahb=%08x unipro=%08x\n"
+          "txsym=%08x rxsym=%08x aux=%08x\n"
+          "hc_read=%u cap=%08x ver=%08x\n"
+          "is=%08x hcs=%08x hce=%08x utrlba=%08x",
+-         gdsc, memGdsc, axi, ahb, unipro, txs, rxs, aux, readHc, cap, ver, is, hcs, hce, utrlba);
++         gdsc, axi, ahb, unipro, txs, rxs, aux, readHc, cap, ver, is, hcs, hce, utrlba);
+ }
+ 
+ // Adopt the controller the firmware left running (native-ufs-probe=3) and issue
+@@ -287,7 +292,7 @@
+ 
+ // Give the UFS stream a pass-through mapping the way Linux does on this firmware.
+ // Hardware 2026-10-17: after hand-off apps_smmu has sCR0 = 0x002f0406 (USFCFG=1, unmatched
+-// streams fault), no stream-match entry for the UFS host (ID 0x60, `iommus = <&apps_smmu 0x60
++// streams fault), no stream-match entry for the UFS host (ID 0xe0, `iommus = <&apps_smmu 0xe0
+ // 0x0>` in the board DT), a TYPE=BYPASS S2CR reads back as FAULT, and sCR0 writes are ignored.
+ // Linux (drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c, qcom_smmu_cfg_probe + qcom_smmu_write_s2cr,
+ // "bypass_quirk") meets exactly this: it reserves the LAST context bank (num_context_banks-1),
+@@ -305,6 +310,7 @@
+ extern "C" volatile uint32_t native_ufs_dpu_state;
+ extern "C" volatile uint32_t native_ufs_dpu_check[8];
+ // The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
++constexpr uint32_t kDpuStream = 0x2800U;   // zeus display stream (sheng: 0x1c00); the second is kDpuStream + 2
+ constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+ static uint64_t *gDpuTables;
+ static uintptr_t gDpuCb;
+@@ -482,7 +488,7 @@
+   unsigned stopLoops = 10000;
+   while ((read32 (hc, 0x60) & 1) && stopLoops--) IODelay (10);
+   if (read32 (hc, 0x60) & 1) panic ("NATIVE_UFS adopt: request list did not stop");
+-  smmuBypassStream (0x60, smmuMap, smmuReport, phys, 16384);
++  smmuBypassStream (0xe0, smmuMap, smmuReport, phys, 16384);
+   write32 (hc, 0x50, static_cast<uint32_t> (phys));
+   write32 (hc, 0x54, static_cast<uint32_t> (phys >> 32));
+   write32 (hc, 0x20, 0xffffffffU);  // clear stale status
+@@ -826,7 +832,7 @@
+ }
+ 
+ // Read-only dump of the apps SMMU (apps_smmu@15000000) global register space and the stream
+-// match entry for the UFS stream ID 0x60 (native-ufs-probe=7). SMMUv2 layout: sCR0 0x0,
++// match entry for the UFS stream ID 0xe0 (native-ufs-probe=7). SMMUv2 layout: sCR0 0x0,
+ // IDR0 0x20, sGFSR 0x48, SMR(n) 0x800+4n, S2CR(n) 0xc00+4n. Nothing is written.
+ void NativeUfs::inspectSmmu (void)
+ {
+@@ -850,7 +856,7 @@
+       valid++;
+       typeCount[(s2cr >> 16) & 3]++;
+       uint32_t mask = (smr >> 16) & 0x7fff;
+-      if (match == 0xffff && (((smr ^ 0x60U) & 0x7fffU) & ~mask) == 0) {
++      if (match == 0xffff && (((smr ^ 0xe0U) & 0x7fffU) & ~mask) == 0) {
+         match = index;
+         matchSmr = smr;
+         matchS2cr = s2cr;
+@@ -860,7 +866,7 @@
+   panic ("NATIVE_UFS smmu\n"
+          "scr0=%08x idr0=%08x idr1=%08x gfsr=%08x\n"
+          "nsmr=%u valid=%u types t0=%u t1=%u t2=%u\n"
+-         "sid0x60 match=%x smr=%08x s2cr=%08x",
++         "sid0xe0 match=%x smr=%08x s2cr=%08x",
+          scr0, idr0, idr1, gfsr, count, valid, typeCount[0], typeCount[1], typeCount[2],
+          match, matchSmr, matchS2cr);
+ }
+@@ -1022,7 +1028,7 @@
+ extern "C" volatile uint32_t native_ufs_irq_mode = 0;
+ 
+ static uint32_t hostCompletionCount (unsigned slot) { return __atomic_load_n (&gSlotGen[slot], __ATOMIC_ACQUIRE); }
+-static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic; }
++static bool hostInterruptMode (void) { return gIrqMode && !hostPanicCaller (); }
+ static uint64_t gSpinTicks = 0;
+ static uint32_t gSpinTicksUs = ~0U;
+ static uint32_t gWaitMode = kUfsWaitSpin;   // boot-arg native-ufs-wait (CompletionWait.h)
+@@ -1170,8 +1176,12 @@
+     dma->release ();
+     return nullptr;
+   }
+-  bzero (*virt, bytes);
+-  cacheCivac (*virt, bytes);
++  // The write-combine list mapping is non-cacheable; bzero's DC ZVA faults
++  // there (cupid SM8450 media abort 2026-11-14). zero32 is the device-memory
++  // safe path used by the read test.
++  zero32 (*virt, bytes);
++  // DC CIVAC is equally undefined on the non-cacheable list mapping.
++  if (cache != kIOMapWriteCombineCache) cacheCivac (*virt, bytes);
+   return dma;
+ }
+ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
+@@ -1266,12 +1276,12 @@
+   hostSlotGeometryRegionA (regionSlots);
+   hostSlotsInit (regionSlots, gHost.lock);
+   native_ufs_slots = gSlotCount;
+-  bzero (gHost.virt, gHost.dmaBytes);
++  zero32 (gHost.virt, gHost.dmaBytes);
+   cacheCivac (gHost.virt, gHost.dmaBytes);
+   uint32_t report[3] = { 0, 0, 0 };
+   gRootDiagnostic.stage = "SMMU and request list";
+   if (!hostStopQueue (why)) return false;
+-  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
++  smmuBypassStream (0xe0, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
+   // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
+   // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
+@@ -1354,8 +1364,10 @@
+     }
+     native_ufs_extra_stream = 0x80000000U | extraReport[0];
+   }
+-  // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
+-  // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
++  // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for the display's two
++  // streams, the first step of letting the display fetch the compositor's pages. Nothing is written. sheng (SM8550): 0x1c00 and 0x1c02
++  // (`iommus = <&apps_smmu 0x1c00 0x2>`). zeus (SM8450): 0x2800 and 0x2802 (live DT qcom,smmu_sde_unsec_cb `iommus = <0x9a 0x2800 0x402>`;
++  // apps_smmu `qcom,handoff-smrs = <0x2800 0x402>`: the boot loader programs that group for its splash scanout).
+   uint32_t dpu = 0, scanout = 0;
+   PE_parse_boot_argn ("dpu", &dpu, sizeof (dpu));
+   PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));
+@@ -1374,7 +1386,7 @@
+       const uint32_t mask = (smr >> 16) & 0x7fff;
+       for (unsigned k = 0; k < 2; ++k) {
+         volatile uint32_t *r = &native_ufs_dpu_smmu[4 + 9 * k];
+-        if (r[0] != 0xffffffffU || ((smr ^ (0x1c00U + 2 * k)) & 0x7fff & ~mask)) continue;
++        if (r[0] != 0xffffffffU || ((smr ^ (kDpuStream + 2 * k)) & 0x7fff & ~mask)) continue;
+         const uint32_t s2cr = read32 (s, 0xc00 + 4 * i), bank = s2cr & 255;
+         r[0] = i | (bank << 16); r[1] = smr; r[2] = s2cr;
+         if (((s2cr >> 16) & 3) == 0 && bank < banks && (pages + banks) * 4096 <= 0xd0000) {
+@@ -1593,6 +1605,13 @@
+   storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', asked);
+   return ok;
+ }
++// RamBlock's scatter read (UniXNU 45d3308c, drivers/RamBlock NativeUfsStoreRun: same layout). One run after another through the reviewed
++// single read; nonzero when every run succeeded.
++struct NativeUfsStoreRun {uint64_t rel;uint32_t blocks;void *dst;};
++extern "C" int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
++  for (uint32_t i = 0; i < count; ++i) if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
++  return 1;
++}
+ 
+ static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
+ {
+@@ -1645,7 +1664,7 @@
+ extern "C" volatile uint32_t native_ufs_extra_iova = 0, native_ufs_extra_bytes = 0;
+ extern "C" volatile uint32_t native_ufs_extra_atos[8] = { 0, 0, 0, 0 };
+ // The display streams' state as the boot loader left it (dpu=2): [0] bit 31 read, stream-match groups | valid ones << 8 | context banks << 16;
+-// [1] sCR0, [2] IDR0, [3] IDR1; for 0x1c00 at [4] and 0x1c02 at [13]: group | bank << 16 (all ones: no match), SMR, S2CR, CBAR, CBA2R, SCTLR,
++// [1] sCR0, [2] IDR0, [3] IDR1; for kDpuStream (zeus 0x2800) at [4] and kDpuStream + 2 at [13]: group | bank << 16 (all ones: no match), SMR, S2CR, CBAR, CBA2R, SCTLR,
+ // TTBR0 low, high, TCR; [22], [23] the two banks' FSR.
+ extern "C" volatile uint32_t native_ufs_dpu_smmu[24] = {};
+ // The display bank's stage 1 (dpu-scanout): bit 31 on, low bits the bank; 0xdead000n the step that refused it (1 bank not as expected,
+@@ -1820,7 +1839,7 @@
+ // UIC command at a time. Returns 1 with *value, 0 on refusal, timeout or a nonzero result code (*value then holds 0xffff0000 | code).
+ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32_t *value)
+ {
+-  if (!gHost.ready || !value || gHostPanic) return 0;
++  if (!gHost.ready || !value || hostPanicCaller ()) return 0;
+   IOLockLock (gHost.lock);
+   int ok = 0;
+   *value = 0xffffffffU;
+@@ -1852,10 +1871,14 @@
+   return gLogRegionBlocks && hostSyncCache () == kIOReturnSuccess;
+ }
+ 
+-// From a panic, before the log writes that keep its message: later host commands no longer wait on the host lock. 1 = the log is open.
++// From a panic, before the log writes that keep its message: the calling thread's later host commands no longer wait on the host lock
++// (RootCommands.h hostPanicCaller); every other thread keeps the locked pool. The first caller owns the panic path. 1 = the log is open.
+ extern "C" int native_ufs_log_panic (void)
+ {
+-  gHostPanic = true;
++  if (!__atomic_load_n (&gHostPanic, __ATOMIC_ACQUIRE)) {
++    gHostPanicThread = current_thread ();
++    __atomic_store_n (&gHostPanic, true, __ATOMIC_RELEASE);
++  }
+   return gLogRegionBlocks != 0;
+ }
+ 
+@@ -2039,6 +2062,16 @@
+ static uint32_t gRootObjects;
+ static uint64_t gRootObjectBase;
+ 
++#if !defined(NATIVE_VERIFIED_BLOCK) || !NATIVE_VERIFIED_BLOCK
++// Cupid bring-up without owner policies: the read path still records transport
++// timing and the stats text reads the verified-block counters, so these have to
++// exist outside the verified implementation below.
++volatile uint64_t native_ufs_verified_blocks = 0;
++volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
++volatile uint32_t native_ufs_integrity_failures = 0;
++static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
++#endif
++
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+ volatile uint64_t native_ufs_verified_blocks = 0;
+ 
+@@ -2399,6 +2432,17 @@
+   }
+   return block->authenticatesVolume (uuid, digest) ? 1 : 0;
+ }
++#else
++// Cupid bring-up: no window carries a signed volume identity, so the root
++// authorization query reports "not a UFS window" for every provider. This is a
++// real definition (not just a weak import) because SourceRootBinding.cpp takes
++// its address and arm64e turns that into a hard authenticated-pointer
++// relocation.
++extern "C" int native_ufs_block_authenticates (IOService *provider, const char *uuid, uint8_t *digest)
++{
++  (void) provider; (void) uuid; (void) digest;
++  return -1;
++}
+ #endif
+ 
+ bool NativeUfsBlock::start (IOService *provider)
+@@ -2688,6 +2732,14 @@
+     bool wait (unsigned index) {
+       NativeUfsBlock *device = gPendingDevice[index];
+       const char *uuid = gPendingUuid[index];
++      if (!uuid[0]) {
++        // No signed identity in this build: the window was started and the
++        // original APFS kext owns the volume UUID from here.
++        gRootDiagnostic.stage = "media publication (unverified)";
++        gRootDiagnostic.publicationPhase = static_cast<unsigned> (UfsRootPhase::Media);
++        gRootDiagnostic.publicationWindow = index;
++        return true;
++      }
+       gRootDiagnostic.stage = "media publication";
+       gRootDiagnostic.publicationPhase = static_cast<unsigned> (UfsRootPhase::Media);
+       gRootDiagnostic.publicationWindow = index;
+@@ -3013,7 +3065,10 @@
+       }
+       return true;
+ #else
+-      return false; // Root publication requires owner verification in every build.
++      // Cupid bring-up without owner policies: there is no signed UUID to gate
++      // on. Publish both windows; the original APFS kext publishes the real
++      // volume UUIDs, and IOFindBSDRoot matches /chosen/root-matching.
++      return true;
+ #endif
+     }
+     bool schedule () {
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -121,7 +121,11 @@
+   gRootDiagnostic.sense = 0;
+   uint8_t *utrd = slot.utrd;
+   uint64_t ucdPhys = slot.ucdPhys;
+-  uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
++  // Volatile: the descriptor is non-cacheable DMA memory (the request list is
++  // write-combined), and clang otherwise merges the dword writes into 8-byte
++  // stores at offset 4/12/20, which are alignment faults on device memory
++  // (cupid SM8450 media abort 2026-11-14).
++  volatile uint32_t *words = reinterpret_cast<volatile uint32_t *> (utrd);
+   for (unsigned index = 0; index < 8; index++) {
+     words[index] = 0;
+   }
+@@ -215,7 +219,7 @@
+     recordTransport (kIOReturnIOError, 15);
+     return false;
+   }
+-  uint32_t *words = reinterpret_cast<uint32_t *> (slot.ucd);
++  volatile uint32_t *words = reinterpret_cast<volatile uint32_t *> (slot.ucd);
+   for (unsigned index = 0; index < (kPrdtOffset + 16) / 4; index++) {
+     words[index] = 0;
+   }
+@@ -381,9 +385,17 @@
+ // Hybrid completion waits (as Linux's hybrid block polling): a wait polls for its first gSpinUs microseconds, then sleeps on the
+ // completion interrupt. Short commands complete while polling; long ones leave the CPU after the budget.
+ static uint32_t gSpinUs = 200;
+-// Set once by the panic path (native_ufs_log_panic). The CPUs that still run may hold a slot forever, so with one slot it is tried for
+-// 200 ms and then used anyway. Commands only poll (TransferPoll.h), so they also run with interrupts masked.
++// Set once by the panic path (native_ufs_log_panic), for the thread that made that call only. A panic here does not always stop the
++// other CPUs: an original kext's unmapped-call panic leaves them running for minutes. If every thread took the panic slot, their
++// commands would share one descriptor and PRDT without a lock, and a read could land in another caller's (zero-copy) pages. So only
++// the panicking thread, which runs with interrupts masked and must not wait, takes the reserved slot and polls; the CPUs that still
++// run keep the locked pool. With one slot the panicking thread tries it for 200 ms and then uses it anyway.
+ static bool gHostPanic = false;
++static thread_t gHostPanicThread = nullptr;
++static bool hostPanicCaller (void)
++{
++  return __atomic_load_n (&gHostPanic, __ATOMIC_ACQUIRE) && current_thread () == gHostPanicThread;
++}
+ 
+ static void hostSlotsInit (unsigned count, IOLock *lock)
+ {
+@@ -396,7 +408,7 @@
+ static UfsSlot hostSlotTake (bool *pooled)
+ {
+   *pooled = false;
+-  if (gHostPanic) {
++  if (hostPanicCaller ()) {
+     if (gSlotCount > 1) return ufsSlot (gSlotCount - 1);
+     for (unsigned tries = 0; tries < 200000; tries++) {
+       if (IOLockTryLock (gSlotLock)) {
+@@ -433,7 +445,7 @@
+ static void hostSlotGive (const UfsSlot &slot, bool pooled)
+ {
+   if (!pooled) return;
+-  if (gHostPanic) { gSlotFree |= 1U << slot.index; return; }   // no sleeper wakes in a panic
++  if (hostPanicCaller ()) { gSlotFree |= 1U << slot.index; return; }   // no sleeper wakes in a panic
+   IOLockLock (gSlotLock);
+   --gSlotsBusy;
+   if (UfsSlotWaiter *waiter = gSlotWaitHead) {

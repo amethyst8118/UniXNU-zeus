@@ -1,0 +1,46 @@
+# XNU patches zeus takes from UniXNU/UniXNU-sheng, patches/xnu-12377/. scripts/zeus-upstream.py sheng <checkout> compares them,
+# --write regenerates them. Do not edit the copies: a zeus change goes into a patch of its own, after them in the series.
+commit = "10ff21718285eb188870e6d63751f861203697f8"
+
+[patch]
+"source-storage-runtime.patch" = {}
+"zzye-sheng-cpu-idle.patch" = {}
+"zzyf-sheng-amp.patch" = {}
+"zzzzzzzzzzz-sheng-edge-matrix.patch" = {}
+"sheng-platform-sleep.patch" = {}
+"sheng-psci-idle.patch" = {}
+# The Apple-logo stall: the dyld pager held a source page while it waited for another (securityd's __DATA).
+"vmwait-dyld-pager-source-release.patch" = {}
+
+[patch."zzzz-sheng-ipados27-bringup.patch"]
+# bsd_init, kern_exit: sheng's boot-log hooks. kern_exec: Darwin 26 posix_spawnattr (23F84 runs Darwin 25's libsystem) and sheng's
+# GPU add-on, wallpaper and staged-app paths. libkern: printfs in factories that kexts import, which breaks their prelink pairing.
+drop_files = [
+  "bsd/kern/bsd_init.c", "bsd/kern/kern_exec.c", "bsd/kern/kern_exit.c",
+  "libkern/c++/OSArray.cpp", "libkern/c++/OSData.cpp", "libkern/c++/OSDictionary.cpp", "libkern/c++/OSNumber.cpp",
+  "libkern/c++/OSString.cpp", "libkern/c++/OSSymbol.cpp",
+]
+# sleh.c: the interrupt sampler of sheng's boot log.
+drop_hunks = ["sheng_prof_ring", "per-interrupt sampling"]
+
+# In sheng's series and left out here, with the reason. A name missing from both lists is reported as NEW.
+[not_used]
+"zzzzzz-sheng-latency-trace.patch" = "trace"
+"zzzzzzzz-sheng-exit-latency.patch" = "trace"
+"zzzzzzzzz-sheng-unnest-trace.patch" = "trace"
+"sheng-main-thread-profile.patch" = "trace"
+"sheng-cache-input-diagnostic.patch" = "trace"
+"sheng-bluetooth-exit-diagnostic.patch" = "trace"
+"zzzzzz-sheng-bsd-checkpoints.patch" = "trace"
+"sheng-bootstrap-checkpoints.patch" = "trace"
+"sheng-headless-startup-checkpoints.patch" = "trace"
+"sheng-startup-failure-log.patch" = "trace"
+"sheng-process-exit-log.patch" = "trace"
+"sheng-tmp-dyld-initial-page-workaround.patch" = "macOS 27.3 only"
+"sheng-wifi-launchd-cache.patch" = "Wi-Fi is not ported"
+"sheng-bluetooth-runtime.patch" = "Bluetooth is not ported"
+"sheng-appsync-runtime.patch" = "not wanted so far"
+"sheng-appsync-user-trust.patch" = "not wanted so far"
+"zzzzzzzzzz-sheng-sigp-reinit-assert.patch" = "to be tested: CPU offline path"
+"sheng-edge-prime-cpu.patch" = "to be tested: could replace zeus-bind-enc (render threads on the prime core)"
+"sheng-cpu-sched-ccidx.patch" = "to be tested: needs sheng-edge-prime-cpu"

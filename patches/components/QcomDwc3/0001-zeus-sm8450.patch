@@ -1,0 +1,121 @@
+zeus: the SM8450 controller as ABL leaves it: stream 0, no eUSB2 repeater, USB 2 only, checked instead of powered (QCOM_DWC3_ZEUS=1).
+--- a/QcomDwc3.cpp
++++ b/QcomDwc3.cpp
+@@ -39,7 +39,16 @@
+ // The DWC3 global, device and OTG registers in the window Apple's class addresses: base + 0xc000.
+ constexpr uint64_t kCore = 0x0a600000, kAppleWindow = kCore + 0xc000, kQscratch = kCore + 0xf8800, kGcc = 0x100000, kTcsr = 0x1fd5000,
+     kPhy = 0x088e3000, kSmmu = 0x15000000, kRsc = 0x17a20000, kCmdDb = 0x81c60000;
+-constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x40;
++#ifndef QCOM_DWC3_ZEUS
++#define QCOM_DWC3_ZEUS 0
++#endif
++// zeus (Xiaomi 12 Pro, SM8450; UniXNU-zeus docs/USB-PLAN.md): the same DWC3 window, QSCRATCH, apps SMMU and INTID 165, the stream
++// is SID 0 (`iommus = <&apps_smmu 0x0 0x0>`), and ABL leaves the block running after fastboot (U1 log 29792262: USB30 GDSC on,
++// every USB branch running, every reset released, the femto HS PHY tuned, DWC_usb31 1.10a halted). bringUp verifies that state
++// instead of the SM8550 power sequence, and runs USB 2 only (UTMI clock) until the QMP PHY is ported. The SM8550 paths stay
++// compiled (kZeus false keeps them) but are never taken on zeus.
++constexpr bool kZeus = QCOM_DWC3_ZEUS;
++constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = kZeus ? 0x0 : 0x40;
+ constexpr unsigned kOwnedTcs = 2;   // shared with the microphone rail under the same lock
+ struct Region {IOMemoryMap *map; volatile uint32_t *va;};
+ Region gGcc, gScratch, gPhy, gTcsrMap;
+@@ -174,6 +183,7 @@
+ }
+ // init powers it and tunes it; every call sets the mode: eusb2_repeater_set_mode, host forces the 19.2 MHz clock enable on.
+ bool repeater(bool init, bool host) {
++    if (kZeus) return true;   // zeus: femto HS PHY, no eUSB2 repeater
+     Region core = {}, cnfg = {}, obs = {}, chn = {};
+     if (!mapRegion(core, 0xc400000, 0x3000) || !mapRegion(cnfg, 0xc42d000, 0x1000 * 2)) return false;
+     Spmi s = {core.va, cnfg.va, nullptr, nullptr, 0, 0, -1};
+@@ -334,6 +344,7 @@
+ }
+ // The USB 3 path, or false for USB 2 only with the UTMI clock in place of the PIPE clock (a USB 2 cable still works on the former).
+ bool superSpeedInit() {
++    if (kZeus) return false;  // zeus: USB 2 only until the SM8450 QMP tables are ported
+     Region tlmm = {};
+     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return false;
+     const bool reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;                   // orientation-gpios, tlmm 11, active high
+@@ -573,7 +584,46 @@
+ OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
+ 
+ namespace {
++// zeus: ABL's state, checked (GDSC on, branches running with CLK_OFF clear, BCRs released). Stats [5] GDSC, [6] the first failing
++// register's value, [8] branch mask found running.
++bool zeusInherited() {
++    volatile uint32_t *g = gGcc.va;
++    native_usb_stats[5] = g[0x49004 / 4];
++    if (!(g[0x49004 / 4] >> 31)) {native_usb_stats[6] = g[0x49004 / 4]; return false;}
++    const uint32_t branches[] = {0x49018, 0x49020, 0x49024, 0x49084, 0x49088};
++    uint32_t running = 0;
++    for (unsigned i = 0; i < sizeof branches / sizeof branches[0]; ++i)
++        if (!(g[branches[i] / 4] & 0x80000000u)) running |= 1u << i;
++    native_usb_stats[8] = running;
++    const uint32_t resets[] = {0x49000, 0x22000, 0x7a000};
++    for (uint32_t r : resets) if (g[r / 4] & 1u) {native_usb_stats[6] = r; return false;}
++    return running == 0x1f;
++}
++bool bringUpZeus() {
++    stage(1);
++    if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gPhy, kPhy, 0x1000) || !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {
++        stage(-1); return false;
++    }
++    gScratch.va += (kQscratch & 0xfff) / 4;
++    stage(3);
++    if (!zeusInherited()) {stage(-3); return false;}
++    stage(5);
++    if (!smmuIdentity()) {stage(-5); return false;}
++    stage(7);
++    gSuperSpeed = false;
++    selectUtmiClock();
++    stage(8);
++    Region window = {};
++    if (!mapRegion(window, kAppleWindow, 0x1000)) {stage(-8); return false;}
++    const uint32_t id = window.va[0x120 / 4];
++    native_usb_stats[1] = id;
++    window.map->release();
++    if ((id & 0xffff0000u) != 0x33310000u && (id & 0xffff0000u) != 0x33320000u && (id & 0xffff0000u) != 0x55330000u) {stage(-9); return false;}
++    stage(9);
++    return true;
++}
+ bool bringUp() {
++    if (kZeus) return bringUpZeus();
+     stage(1);
+     if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gTcsrMap, kTcsr, 0x1000) || !mapRegion(gPhy, kPhy, 0x1000) ||
+         !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); return false;}
+@@ -731,8 +781,25 @@
+     } else {
+         QcomDwc3Nub::route(gDeviceNub);
+         // A USB host on the cable: lockdownd's launch event, then the family goes on the bus when configd's description arrives.
+-        IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
+-        native_usb_stats[20] = (uint32_t)gController->cable(true);
++        // publishResource, not setProperty: lockdownd's launch event com.apple.lockdown.USBHost is an IOKit match on IOResources with
++        // AppleUSBCableType = USBHost, and a property change alone sends no match notification. publishResource re-registers
++        // IOResources (gIOResourceGenerationCount++, registerService), so launchd sees it whenever the role is entered. zeus usb3 (log
++        // 297f82a4): with setProperty lockdownd never ran in 1670 s, configd's USBDeviceConfiguration stayed at "Waiting for lockdownd",
++        // and the family never configured or powered the controller.
++        if (OSString *cable = OSString::withCString("USBHost")) {
++            IOService::publishResource("AppleUSBCableType", cable);
++            cable->release();
++        }
++        IOReturn powered = gController->cable(true);
++        // zeus: no UCSI answer to wait for, so the device role is entered right after publish, before the controller's power management
++        // is initialised (usb2 log 2975e358: changePowerStateTo -> IOPMNotYetInitialized, no powerOn). Retry until it is, 60 s at most;
++        // [9] counts the retries (the SM8550 rail mask, unused on zeus).
++        for (unsigned i = 0; kZeus && powered == IOPMNotYetInitialized && i < 240; ++i) {
++            IOSleep(250);
++            powered = gController->cable(true);
++            native_usb_stats[9] = i + 1;
++        }
++        native_usb_stats[20] = (uint32_t)powered;
+     }
+ }
+ void hostStats() {
+@@ -820,6 +887,8 @@
+ }
+ // The hardware, before the classes exist: a failure leaves the system running with USB off.
+ extern "C" bool qcom_dwc3_bring_up(void) {return bringUp();}
++// zeus diagnostics (ZeusUsbProbe.cpp #usb dg row): the device-mode controller object, once published.
++extern "C" IOService *qcom_dwc3_controller(void) {return gController;}
+ // After the module's metaclasses are registered: publish the provider and start the controller.
+ // For bring-up (usb=2): what the core and the SMMU see while the system stack runs, sampled about every 5 ms for the link state.
+ // cycle (usb=3) also takes the controller off the bus and back once, the path a cable removal runs, for an unattended host check.

@@ -37,7 +37,7 @@ iPhone iOS 27 one.
 
 ## Workflow
 
-1. Install the profile: `scripts/install-os-profile.sh ../UniXNU`.
+1. The OS profiles are in `os-profiles/`; UniXNU reads them from here.
 2. Resolve: `./unixnu defconfig cupid_ios27_defconfig -D ../UniXNU-cupid`,
    `./unixnu fetch -D ../UniXNU-cupid`, `./unixnu status --json -D ../UniXNU-cupid`.
 3. Kernel: `./unixnu build kernel -D ../UniXNU-cupid` (macOS runner or a Mac

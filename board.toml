@@ -10,9 +10,8 @@ description = "Xiaomi 12 Pro (zeus)"
 # zeus (Xiaomi 12 Pro), derived from obaosp/UniXNU-cupid. This only changes the package folder, not any output name.
 kit = "sheng"
 soc_source = "sm8450"
-# iPhone-flavoured iOS 26.5.2 (23F84) profile (iOS 27 lives on branch zeus-ios27). The profile is shipped in this repository
-# under profiles/os/ and installed into the UniXNU checkout by
-# scripts/install-os-profile.sh; UniXNU main does not carry it yet.
+# iPhone-flavoured iOS 26.5.2 (23F84) profile (iOS 27 lives on branch zeus-ios27). The profile is os-profiles/ of this
+# repository, where UniXNU looks after its own profiles/os/.
 os_profile = "ios-26.5.2-23F84"
 
 [userdata]
@@ -124,7 +123,6 @@ panic_screen = true
 # UFS root on: the kernel takes its root from the SHNGROOT windows in userdata.
 # With Android data still in userdata the driver only reads the GPT and LBA
 # 3170304 and rejects the missing manifest (cupid notes/ROOT-UFS.md).
-# (iOS 26 branch: the zeus-panic-after diagnostic patch is not in the series.)
 # data-persist=2 (sheng): the 4 GiB Data seed is a "big" RAM disk (logical > 2 GiB) with no volatile mode; without
 # the persistent store every write returns kIOReturnNotReady ("disk1: device is not ready", boot log 6c39b67d7).
 # The store is a window just below the 1 GiB log reserve at the end of userdata (NativeUfs.cpp, guarded).
@@ -133,7 +131,7 @@ panic_screen = true
 # offline-mobile-graphics-load=1 is required: bsd_init's native_mobile_graphics_load_probe loads IOMobileGraphicsFamily, and
 # offline-legacy-register only runs after it. Without it there is no display, CADisplay is empty, and SpringBoard aborts with
 # "failed to find the main CADisplay" (gpum15, 2026-11-22).
-kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "amfi_get_out_of_my_way=1", "log=1", "data-persist=2", "smp=1", "armcpu-spi-ipi=0", "offline-key-events=1", "sheng-aks=1", "offline-hid-input=1", "offline-hid-home=1", "sheng-touch=4", "sheng-touch-hid=1", "sheng-buttons=1", "cpufreq=4", "armcpu-edge=1", "zeus-usb=1", "sched_preemption_disable_debug_mode=1", "interrupt-masked-debug-mode=1", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=3", "offline-legacy-pm=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-legacy-validate=1", "offline-legacy-cpu-present=1", "vsync=60", "vsync-fixed=1", "zeus-usbeth=2", "zeusacm=1", "owner-staged-apps=1", "migration-done=1", "cryptex-os=1", "msgbuf=1048576"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "amfi_get_out_of_my_way=1", "log=1", "data-persist=2", "smp=1", "armcpu-spi-ipi=0", "offline-key-events=1", "sheng-aks=1", "offline-hid-input=1", "offline-hid-home=1", "sheng-touch=4", "sheng-touch-hid=1", "sheng-buttons=1", "cpufreq=4", "armcpu-edge=1", "zeus-usb=1", "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-phase=4", "vsync=60", "zeus-usbeth=2", "zeusacm=1", "owner-staged-apps=1", "migration-done=1", "cryptex-os=1", "armcpu-self-ipi=0", "gpu-power=8", "gpu-power-delay=5", "gpu-metal=1", "gpu-addon=1", "log-gpu=1", "sheng-fb-gpu=1", "fb-gpu=1", "gpu-level=12", "gpu-bw=9", "gpu-dcvs=1", "fb-size=804x1748", "offline-legacy-unit-scale=2", "dpu-autorefresh=1", "dpu-scanout=2", "fb-bgra=1", "cpufreq-cap=2100", "zeus-bind-enc=7", "zeus-prime=0", "log-live=1", "zeus-top=1", "sched_preemption_disable_debug_mode=0", "interrupt-masked-debug-mode=0"]
 
 [payload.runtime]
 # Minimal iOS 27 runtime (sheng's [payload.runtime] without display, GPU addon,

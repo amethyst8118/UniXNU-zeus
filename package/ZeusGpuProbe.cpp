@@ -89,7 +89,7 @@ extern "C" volatile uint32_t native_adreno_open_log_count __attribute__((weak));
 extern "C" volatile uint32_t native_adreno_mount_fail[4] __attribute__((weak));
 extern "C" volatile uint32_t native_adreno_table_switches[8] __attribute__((weak));
 extern "C" volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak));
-// patches/armsmmu4k/0001: why the SMMU kit last returned ArmSmmu4KStateMismatch ([0] count, [1] where, then that check's values).
+// patches/components/ArmSmmu4K/0001: why the SMMU kit last returned ArmSmmu4KStateMismatch ([0] count, [1] where, then that check's values).
 extern "C" volatile uint32_t armsmmu4k_mismatch[20] __attribute__((weak));
 // IO coherence (from sheng GpuPowerProbe.cpp, BSD-2-Clause-Patent): the driver core maps imported user memory write-back and skips
 // the per-submission clean/invalidate only when native_adreno_io_coherent is 1, and table pages go uncleaned only with
@@ -128,7 +128,7 @@ vm_map_t get_task_map_reference(task_t task);
 kern_return_t vm_map_read_user(vm_map_t map, vm_map_address_t src, void *dst, vm_size_t size);
 void vm_map_deallocate(vm_map_t map);
 }
-// patches/armsmmu4k/0002: the SMR mask the kit gives its owned streams.
+// patches/components/ArmSmmu4K/0002: the SMR mask the kit gives its owned streams.
 extern "C" volatile uint16_t armsmmu4k_smr_mask __attribute__((weak));
 
 namespace {

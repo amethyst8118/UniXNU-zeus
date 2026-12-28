@@ -1,19 +1,17 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1959,6 +1959,68 @@
+@@ -1959,6 +1959,66 @@
  		    proc_getpid(p), (uint32_t)tv_sec, tv_msec);
  	}
  #endif /* (DEVELOPMENT || DEBUG) && CONFIG_COREDUMP */
 +}
 +
 +/*
-+ * zeus bring-up: when initproc dies, put the faulting user state and the
-+ * kernel log tail on the panic screen (no log survives a reset on zeus).
++ * zeus: when initproc dies, put its faulting user state in the panic message.
 + */
 +#include <mach/arm/thread_status.h>
 +extern struct arm_saved_state *find_user_regs(thread_t);
-+extern const char *zeus_log_tail(void);
 +static char zeus_init_crash[1024];
 +
 +static const char *
@@ -76,17 +74,17 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  	if (p->p_exit_reason == OS_REASON_NULL) {
 -		panic_with_options(0, NULL, panic_options_mask, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
 -		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
-+		panic_with_options(0, NULL, panic_options_mask, "%s -- no exit reason available -- (signal %d, exit status %d %s)\n%s\n%s",
++		panic_with_options(0, NULL, panic_options_mask, "%s -- no exit reason available -- (signal %d, exit status %d %s)\n%s",
 +		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
-+		    (p == initproc) ? zeus_initproc_crash_state() : "", (p == initproc) ? zeus_log_tail() : "");
++		    (p == initproc) ? zeus_initproc_crash_state() : "");
  	} else {
 -		panic_with_options(0, NULL, panic_options_mask, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s",
-+		panic_with_options(0, NULL, panic_options_mask, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s\n%s\n%s",
++		panic_with_options(0, NULL, panic_options_mask, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s\n%s",
  		    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
  		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
 -		    exit_reason_desc ? exit_reason_desc : "none");
 +		    exit_reason_desc ? exit_reason_desc : "none",
-+		    (p == initproc) ? zeus_initproc_crash_state() : "", (p == initproc) ? zeus_log_tail() : "");
++		    (p == initproc) ? zeus_initproc_crash_state() : "");
  	}
  }
  

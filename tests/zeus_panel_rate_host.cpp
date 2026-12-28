@@ -7,36 +7,43 @@
 #include <vector>
 using namespace zeus_panel;
 struct Sim {
-    uint64_t ns = 0, epoch = 0; uint32_t base = 0; unsigned panelHz = 60; uint32_t busyUs = 6900;
-    std::map<uint32_t, uint32_t> dsi, intf; std::vector<uint32_t> fifo; unsigned sends = 0, dsiWrites = 0, intfWrites = 0, overlap = 0;
-    bool ignore = false, stuck = false, ack = false, dead = false, unlocked = false; uint8_t staged = 0xff;
+    uint64_t ns = 0, epoch = 0; uint32_t base = 0; unsigned panelHz = 60; uint32_t busyUs = 7074;
+    std::map<uint32_t, uint32_t> dsi, intf; std::vector<uint32_t> fifo; unsigned sends = 0, dsiWrites = 0, intfWrites = 0, bad = 0;
+    // What this panel needs: 0 the short way, 1 the whole sequence, 2 low-power signalling, 9 nothing works. half: frames stay at half the
+    // tear rate, until the second tear setup if wideHelps.
+    unsigned needs = 0; bool stuck = false, ack = false, dead = false, unlocked = false, noPin = false, half = false, wideHelps = false;
+    uint8_t staged = 0xff; unsigned seen = 0;
     Sim() {
         dsi[kDsiVersionReg] = kDsiVersion26; dsi[kDsiControl] = 0x1f5; dsi[kDsiDmaControl] = 0x14000000; dsi[kDsiTrigger] = 0x80000004;
-        dsi[kDsiInterrupt] = 0x02000002; dsi[kDsiDmaLength] = 0x24; dsi[kDsiPattern] = 0;
-        intf[kTearCount0] = (1u << 20) | (1u << 19) | 98; intf[kAutorefresh] = 0x80000001;
+        dsi[kDsiInterrupt] = 0x02000502; dsi[kDsiDmaLength] = 0x24; dsi[kDsiPattern] = 0;
+        intf[kTearCount0] = 0x180064; intf[kAutorefresh] = 0x80000001; intf[kTearHeight] = 0xfff0; intf[kTearStart] = 3200;
     }
-    uint64_t period() const {return 1000000000ull / panelHz;}
-    uint32_t frames() const {return dead ? 7 : base + uint32_t((ns - epoch) / period());}
-    bool busy() const {return !dead && (ns - epoch) % period() < busyUs * 1000ull;}
-    void rate(unsigned hz) {base = frames(); epoch = ns - (ns - epoch) % period(); panelHz = hz;}
+    bool on() {return intf[kAutorefresh] >> 31;}
+    uint64_t panel() const {return 1000000000ull / panelHz;}
+    uint64_t period() {return panel() * (half && panelHz == 120 && !(wideHelps && intf[kTearHeight] == kTotalLines * 2) ? 2 : 1);}
+    uint32_t frames() {return dead ? 7 : base + (on() ? uint32_t((ns - epoch) / period()) : 0);}
+    bool busy() {return !dead && on() && (ns - epoch) % period() < busyUs * 1000ull;}
+    void fold() {base = frames(); epoch = ns;}
     void trigger() {
-        ++sends; if (busy()) ++overlap;
+        ++sends; if (busy() || on()) ++bad;                                  // commands only while no frame can start
         if (stuck) {dsi[kDsiStatus] |= kDmaBusy; return;}
         dsi[kDsiInterrupt] |= kDmaDone; if (ack) {dsi[kDsiAck] |= 1; dsi[kDsiInterrupt] |= kErrorPending;}
-        // The panel: parse the packets exactly as they go out.
-        std::vector<uint8_t> bytes; size_t at = 0; bool last = false;
-        while (at < fifo.size() && !last) {
-            const uint32_t h = fifo[at++], n = h & 0xffff; last = h >> 31;
-            if (((h >> 16) & 0xff) != 0x39 || !(h & 0x40000000)) {printf("bad header %08x\n", h); return;}
-            bytes.clear(); for (uint32_t i = 0; i < n; ++i) bytes.push_back(uint8_t(fifo[at + i / 4] >> (8 * (i % 4))));
-            at += (n + 3) / 4;
-            if (bytes == std::vector<uint8_t>{0xf0, 0x5a, 0x5a}) unlocked = true;
-            else if (bytes == std::vector<uint8_t>{0xf0, 0xa5, 0xa5}) unlocked = false;
-            else if (bytes.size() == 2 && bytes[0] == 0x60 && unlocked) staged = bytes[1];
-            else if (bytes == std::vector<uint8_t>{0xf7, 0x0f} && unlocked && !ignore) rate(staged == 0 ? 120 : staged == 1 ? 60 : 30);
-        }
-        if (at != fifo.size() || !last || unlocked || at * 4 != dsi[kDsiDmaLength]) {printf("bad stream\n"); panelHz = 1;}
+        if (fifo.size() % 2 || fifo.empty()) {++bad; return;}
+        const uint32_t h = fifo[0]; std::vector<uint8_t> b; const uint32_t type = (h >> 16) & 0xff; size_t used = 1;
+        if (!(h >> 31)) ++bad;
+        if (type == 0x15) b = {uint8_t(h), uint8_t(h >> 8)};
+        else if (type == 0x39 && (h & 0x40000000)) {const uint32_t n = h & 0xffff; for (uint32_t i = 0; i < n; ++i) b.push_back(uint8_t(fifo[1 + i / 4] >> (8 * (i % 4)))); used += (n + 3) / 4;}
+        else ++bad;
+        if (dsi[kDsiDmaLength] != used * 4) ++bad;
         fifo.clear();
+        const unsigned way = dsi[kDsiDmaControl] & kLowPower ? 2 : 1;
+        // Byte for byte the device tree's packet at this place, apart from the rate.
+        if (b.size() == 2 && b[0] == 0x60) staged = b[1];
+        if (b == std::vector<uint8_t>{0xf0, 0x5a, 0x5a}) unlocked = true;
+        if (b == std::vector<uint8_t>{0xf0, 0xa5, 0xa5}) unlocked = false;
+        if (seen < kPackets && b.size() == kSequence[seen].length && (b[0] == 0x60 || !memcmp(b.data(), kSequence[seen].bytes, b.size()))) ++seen; else seen = b[0] == 0x2a;
+        const bool whole = seen == 28;                                        // everything up to the last apply
+        if (b == std::vector<uint8_t>{0xf7, 0x0f} && unlocked && staged != 0xff && (staged == 1 || needs == 0 || (whole && needs == 1) || (whole && needs == 2 && way == 2))) {fold(); panelHz = staged == 0 ? 120 : 60;}
     }
 };
 static Sim *S(void *c) {return static_cast<Sim *>(c);}
@@ -53,7 +60,8 @@ static Io io(Sim &s) {
             s.dsi[r] = v;},
         [](void *c, uint32_t r) -> uint32_t {Sim &s = *S(c); s.ns += 200; if (r == kFrameCount) return s.frames();
             if (r == kTearLine) return s.busy() ? uint32_t((s.ns - s.epoch) % s.period() * kHeight / (s.busyUs * 1000ull)) + 1 : kHeight + 5; return s.intf[r];},
-        [](void *c, uint32_t r, uint32_t v) {++S(c)->intfWrites; S(c)->intf[r] = v;},
+        [](void *c, uint32_t r, uint32_t v) {Sim &s = *S(c); ++s.intfWrites; s.fold(); s.intf[r] = v;},
+        [](void *c) -> bool {Sim &s = *S(c); s.ns += 200; return !s.noPin && s.ns % s.panel() < 150000;},
         [](void *c, unsigned us) {S(c)->ns += us * 1000ull;}, [](void *c, unsigned ms) {S(c)->ns += ms * 1100000ull;},
         [](void *c) -> uint64_t {return S(c)->ns;}};
 }
@@ -61,28 +69,33 @@ static int failures;
 #define CHECK(x) do {if (!(x)) {printf("FAIL %s:%d %s\n", name, __LINE__, #x); ++failures;}} while (0)
 template <class F, class G> static void test(const char *name, F prepare, G check) {
     Sim s; prepare(s); const auto dsi = s.dsi, intf = s.intf; Result r; Switch(io(s), r).run(120);
-    printf("%-22s error=%u send=%u hz=%u before=%u after=%u busy=%u tear=%08x restored=%u sends=%u time=%llums\n", name, r.error, r.sendError, r.hz,
-           r.milliHzBefore, r.milliHzAfter, r.busyUs, r.tearAfter, r.restored, s.sends, (unsigned long long)(s.ns / 1000000));
-    CHECK(!s.overlap); CHECK(r.hz == s.panelHz);   // iOS is told what the panel does, in every case
-
+    printf("%-22s error=%u way=%u hz=%u frames %u>%u tear %u>%u pulse=%u busy=%u restored=%u sends=%u %llums\n", name, r.error, r.way, r.hz,
+           r.frameBefore, r.frameAfter, r.tearBefore, r.tearAfter, r.pulseUs, r.busyUs, r.restored, s.sends, (unsigned long long)(s.ns / 1000000));
+    CHECK(!s.bad); CHECK(r.hz == s.panelHz);                                  // iOS is told what the panel does, in every case
+    CHECK(s.intf[kAutorefresh] == intf.at(kAutorefresh));
     if (!s.stuck) for (uint32_t at : {kDsiControl, kDsiDmaControl, kDsiDmaLength, kDsiTrigger, kDsiPattern}) CHECK(s.dsi[at] == dsi.at(at));
+    if (r.hz == 60) for (auto &x : intf) CHECK(s.intf[x.first] == x.second);  // everything put back
+    else if (r.way) CHECK(s.intf[kTearCount0] == 0x180032);
     check(s, r, name);
 }
+#define CASE [](Sim &s, Result &r, const char *name)
 int main() {
-    { const char *name = "encode"; uint32_t w[kWords]; encode(120, w); CHECK(w[0] == 0x40390003 && w[1] == 0xff5a5af0 && w[3] == 0xffff0060 && w[6] == 0xc0390003);
-      encode(60, w); CHECK(w[3] == 0xffff0160); CHECK(tearCount(60) == 98 && tearCount(120) == 49); }
     auto untouched = [](Sim &s, const char *name) {CHECK(!s.dsiWrites && !s.intfWrites && !s.sends && s.panelHz == 60);};
-    test("switch", [](Sim &) {}, [](Sim &s, Result &r, const char *name) {CHECK(!r.error && r.hz == 120 && s.panelHz == 120 && s.sends == 1); CHECK((s.intf[kTearCount0]) == ((3u << 19) | 49));});
-    test("slow but fits", [](Sim &s) {s.busyUs = 7300;}, [](Sim &s, Result &r, const char *name) {CHECK(r.hz == 120 && s.panelHz == 120);});
-    test("already 120", [](Sim &s) {s.panelHz = 120;}, [&](Sim &s, Result &r, const char *name) {CHECK(!r.error && r.hz == 120 && !s.dsiWrites && !s.intfWrites);});
-    test("panel ignores it", [](Sim &s) {s.ignore = true;}, [](Sim &s, Result &r, const char *name) {CHECK(r.error == kRateNotReached && r.hz == 60 && r.restored && s.sends == 2 && s.intf[kTearCount0] == ((3u << 19) | 98));});
-    test("panel error", [](Sim &s) {s.ack = true;}, [](Sim &s, Result &r, const char *name) {CHECK(!r.error && r.sendError == kSendError && r.hz == 120 && !(s.dsi[kDsiInterrupt] & kErrorPending));});
-    test("error and ignored", [](Sim &s) {s.ack = s.ignore = true;}, [](Sim &s, Result &r, const char *name) {CHECK(r.error == kSendError && r.hz == 60 && s.intf[kTearCount0] == ((3u << 19) | 98));});
-    test("engine stuck", [](Sim &s) {s.stuck = true;}, [](Sim &s, Result &r, const char *name) {CHECK(r.error == kSendTimeout && r.hz == 60 && s.sends == 1 && s.panelHz == 60);});
+    test("short way", [](Sim &) {}, CASE {CHECK(!r.error && r.way == 1 && s.sends == 4);});
+    test("whole sequence", [](Sim &s) {s.needs = 1;}, CASE {CHECK(!r.error && r.way == 2 && s.sends == 33);});
+    test("low power", [](Sim &s) {s.needs = 2;}, CASE {CHECK(!r.error && r.way == 3);});
+    test("panel never", [](Sim &s) {s.needs = 9;}, CASE {CHECK(r.error == kPanelStayed && r.restored);});
+    test("no pin, whole", [](Sim &s) {s.needs = 1; s.noPin = true;}, CASE {CHECK(!r.error && r.way == 2);});
+    test("no pin, never", [](Sim &s) {s.needs = 9; s.noPin = true;}, CASE {CHECK(r.error == kPanelStayed && r.restored);});
+    test("half the frames", [](Sim &s) {s.half = true;}, CASE {CHECK(r.error == kFramesStayed && r.restored && Switch::near(r.ways[0].tearMilliHz, 120) && Switch::near(r.ways[0].frameMilliHz, 60));});
+    test("half, wide helps", [](Sim &s) {s.half = s.wideHelps = true;}, CASE {CHECK(!r.error && r.way == 1 && Switch::near(r.ways[0].wideMilliHz, 120));});
+    test("already 120", [](Sim &s) {s.panelHz = 120;}, CASE {CHECK(!r.error && r.way == 0 && !s.dsiWrites && !s.intfWrites);});
+    test("link errors", [](Sim &s) {s.ack = true;}, CASE {CHECK(!r.error && r.ways[0].error == kSendError && !(s.dsi[kDsiInterrupt] & kErrorPending));});
+    test("engine stuck", [](Sim &s) {s.stuck = true;}, CASE {CHECK(r.error == kSendTimeout && s.sends == 1);});
     test("link too slow", [](Sim &s) {s.busyUs = 8250;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kLinkTooSlow); untouched(s, name);});
     test("other DSI version", [](Sim &s) {s.dsi[kDsiVersionReg] = 0x20070000;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kDsiVersion); untouched(s, name);});
-    test("no tear pin", [](Sim &s) {s.intf[kTearCount0] = (1u << 19) | 98;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kNoTearPin); untouched(s, name);});
-    test("unknown tear count", [](Sim &s) {s.intf[kTearCount0] = (3u << 19) | 300;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kTearCount); untouched(s, name);});
+    test("no tear pin", [](Sim &s) {s.intf[kTearCount0] = 0x80064;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kNoTearPin); untouched(s, name);});
+    test("unknown tear count", [](Sim &s) {s.intf[kTearCount0] = 0x18012c;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kTearCount); untouched(s, name);});
     test("autorefresh off", [](Sim &s) {s.intf[kAutorefresh] = 0;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kNoAutorefresh); untouched(s, name);});
     test("no frames", [](Sim &s) {s.dead = true;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kNoFrames); untouched(s, name);});
     printf(failures ? "PANEL_RATE_FAILED %d\n" : "PANEL_RATE_OK\n", failures); return failures != 0;

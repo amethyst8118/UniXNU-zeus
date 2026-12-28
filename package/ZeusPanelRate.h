@@ -2,13 +2,15 @@
 // Panel refresh rate for zeus (SM8450, DPU 8.1, DSI0 v2.6, panel l2_38_0c_0a: 1440x3200, DSC, command mode). Pure logic over callbacks,
 // so tests/zeus_panel_rate_host.cpp runs it against a simulated controller; DisplayTimingProbe.cpp supplies the registers.
 //
-// The live device tree (qcom,mdss_dsi_l2_38_0c_0a_dsc_cmd) gives every rate the same clock, PHY timings and transfer time. Its 60 and
-// 120 Hz sequences, both the power-on and the timing-switch one, differ in one byte: DCS 0x60 = 01 (60 Hz) or 00 (120 Hz), inside
-// F0 5A 5A (unlock) ... F7 0F (apply), F0 A5 A5 (lock). Everything else in the switch sequence is already in the panel, so only those four
-// packets are sent. They fit the controller's 64-byte command FIFO: no memory, no display SMMU.
+// The live device tree (qcom,mdss_dsi_l2_38_0c_0a_dsc_cmd) gives every rate the same clock, PHY timings and transfer time, and its 60 and
+// 120 Hz sequences differ in one byte: DCS 0x60 = 01 (60 Hz) or 00 (120 Hz). gpum93 sent only the four packets around that byte, in one
+// transfer between two automatic refreshes: no error, still 60 frames a second. So the automatic refresh now stops while commands go out and
+// each packet is a transfer of its own (as hakios-unicorn's working panel_hz=120, SM8475), and the panel's tear signal, read on its pin,
+// says whether the panel switched, apart from how many frames the controller sends. The ways are tried in turn: the four packets, the whole
+// device-tree sequence, the whole sequence in low-power signalling.
 //
-// The command FIFO sequence and the tear-check update follow UniXNU's Xiaomi 12T Pro port (diting, SM8475, the same DSI v2.6 block:
-// drivers/DitingPower/DitingBacklightProtocol.h and DitingPanelTear.h, BSD-2-Clause-Patent), which reached 121.04 Hz this way.
+// The command FIFO use (no memory, no display SMMU) and the tear-check update follow UniXNU's Xiaomi 12T Pro port (diting, SM8475, the same
+// DSI v2.6: DitingBacklightProtocol.h, DitingPanelTear.h); the second tear setup is QcomDsiDcsDisplay's (fuxi). Both BSD-2-Clause-Patent.
 #pragma once
 #include <stdint.h>
 
@@ -20,6 +22,7 @@ struct Io {
     void (*dsiWrite)(void *, uint32_t, uint32_t);
     uint32_t (*intfRead)(void *, uint32_t);              // interface 1 (DSI0)
     void (*intfWrite)(void *, uint32_t, uint32_t);
+    bool (*tearPin)(void *);                             // the panel's tear signal (gpio86)
     void (*delayUs)(void *, unsigned);
     void (*sleepMs)(void *, unsigned);
     uint64_t (*nowNs)(void *);
@@ -27,22 +30,27 @@ struct Io {
 
 enum Error : uint32_t {
     kOk = 0, kBadRate = 1, kDsiVersion = 2, kDsiState = 3, kNoAutorefresh = 4, kNoTearPin = 5, kTearCount = 6, kLinkTooSlow = 7,
-    kNoGap = 8, kSendTimeout = 9, kSendError = 10, kTearWrite = 11, kRateNotReached = 12, kNoFrames = 13,
+    kLinkBusy = 8, kSendTimeout = 9, kSendError = 10, kPanelStayed = 11, kFramesStayed = 12, kNoFrames = 13,
 };
 
+constexpr unsigned kWays = 3, kTearWords = 15;
+struct Way {uint32_t sent, error, tearMilliHz, frameMilliHz, wideMilliHz;};   // packets sent, last send error, the panel, frames, frames with the second tear setup
 struct Result {
-    uint32_t error, sendError, hz;                       // hz: what the panel runs at afterwards (60 or 120)
-    uint32_t milliHzBefore, milliHzAfter, busyUs;        // frames sent per second (x1000); time the link needs for one frame
-    uint32_t tearBefore, tearAfter, autorefresh, dsiStatus, dsiInterrupt, dsiAck;
-    uint32_t restored;                                   // 1: the switch was undone and 60 Hz confirmed again
+    uint32_t error, hz, restored;                        // hz: what the panel runs at afterwards; restored: 60 Hz set and confirmed again
+    uint32_t frameBefore, tearBefore, pulseUs, busyUs;   // frames and tear signals per second x1000; tear pulse width; link time per frame
+    uint32_t frameAfter, tearAfter, way;                 // way: which one worked, from 1
+    uint32_t autorefresh, dsiStatus, dsiInterrupt, dsiAck, dsiDma, dsiTrigger;
+    uint32_t tear[kTearWords];                           // the tear registers 0x280 .. 0x2b8 as found
+    Way ways[kWays];
 };
 
 // INTF registers (from the interface's base).
-constexpr uint32_t kFrameCount = 0xac, kTearCount0 = 0x288, kTearLine = 0x2b0, kAutorefresh = 0x2b4;
-constexpr uint32_t kTearPin = 1u << 20, kTearCountMask = 0x7ffffu;
+constexpr uint32_t kFrameCount = 0xac, kTearBase = 0x280, kTearCount0 = 0x288, kTearHeight = 0x28c, kTearWrCount = 0x290, kTearInit = 0x294,
+                   kTearThreshold = 0x29c, kTearStart = 0x2a0, kTearRdIrq = 0x2a4, kTearLine = 0x2b0, kAutorefresh = 0x2b4;
+constexpr uint32_t kTearPin = 1u << 20, kTearCountMask = 0x7ffffu, kRefreshOn = 1u << 31;
 constexpr uint32_t kHeight = 3200, kTotalLines = 3200 + 24 + 24 + 8;
-constexpr uint32_t kXoHz = 19200000u;
-// The link needs up to 7300 us a frame (qcom,mdss-mdp-transfer-time-us); a frame period at 120 Hz is 8333 us.
+constexpr uint32_t kTearSetup[6] = {kTearHeight, kTearWrCount, kTearInit, kTearThreshold, kTearStart, kTearRdIrq};
+// The link needs up to 7300 us a frame (qcom,mdss-mdp-transfer-time-us; 7074 measured); a frame period at 120 Hz is 8333 us.
 constexpr uint32_t kMaxBusyUs = 8100;
 
 // DSI controller registers.
@@ -50,37 +58,78 @@ constexpr uint32_t kDsiVersionReg = 0x000, kDsiControl = 0x004, kDsiStatus = 0x0
                    kDsiAck = 0x068, kDsiTrigger = 0x084, kDsiDmaTrigger = 0x090, kDsiInterrupt = 0x110, kDsiPattern = 0x15c,
                    kDsiPatternData = 0x17c, kDsiFifoReset = 0x1ec;
 constexpr uint32_t kDsiVersion26 = 0x20060000u, kDmaBusy = 1u << 1, kMdpBusy = 1u << 2, kDmaDone = 1u << 0, kErrorPending = 1u << 24;
-constexpr uint32_t kCommandEnable = 1u << 2, kAckErrors = 0x1193bfffu;
+constexpr uint32_t kCommandEnable = 1u << 2, kAckErrors = 0x1193bfffu, kLowPower = 1u << 26, kEmbedded = 1u << 28;
 // The interrupt register's mask bits; the others are status bits, cleared by writing one.
 constexpr uint32_t kInterruptMasks = (1u << 1) | (1u << 9) | (1u << 11) | (1u << 13) | (1u << 15) | (1u << 17) | (1u << 21) | (1u << 25) |
                                      (1u << 29) | (1u << 31);
 constexpr uint32_t kTriggerMask = (1u << 16) | 0xfu, kPatternMask = (3u << 16) | 6u;
-constexpr uint32_t kDmaMask = (3u << 30) | (1u << 29) | (1u << 28) | (1u << 26) | (1u << 24);
+constexpr uint32_t kDmaMask = (3u << 30) | (1u << 29) | kEmbedded | kLowPower | (1u << 24);
 
-inline uint32_t tearCount(unsigned hz) {return hz ? kXoHz / (kTotalLines * hz) : 0;}
+struct Packet {uint8_t type, length, bytes[15];};
+// qcom,mdss-dsi-timing-switch-command of wqhd_120hz_index_01, in order (wqhd_60hz_index_00 has 60 01).
+constexpr Packet kSequence[] = {
+    {0x39, 5, {0x2a, 0x00, 0x00, 0x05, 0x9f}},
+    {0x39, 5, {0x2b, 0x00, 0x00, 0x0c, 0x7f}},
+    {0x39, 3, {0xf0, 0x5a, 0x5a}},
+    {0x39, 2, {0xc3, 0x0c}},
+    {0x39, 3, {0xf0, 0xa5, 0xa5}},
+    {0x39, 3, {0xf0, 0x5a, 0x5a}},
+    {0x15, 2, {0xb9, 0x00}},
+    {0x39, 4, {0xb0, 0x00, 0x06, 0xb9}},
+    {0x39, 7, {0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+    {0x39, 2, {0xf7, 0x0f}},
+    {0x39, 3, {0xf0, 0xa5, 0xa5}},
+    {0x39, 3, {0xf0, 0x5a, 0x5a}},
+    {0x39, 4, {0xb0, 0x00, 0x08, 0xcb}},
+    {0x39, 2, {0xcb, 0x27}},
+    {0x39, 3, {0xbd, 0x21, 0x82}},
+    {0x39, 4, {0xb0, 0x00, 0x10, 0xbd}},
+    {0x39, 2, {0xbd, 0x00}},
+    {0x39, 4, {0xb0, 0x00, 0x21, 0xbd}},
+    {0x39, 15, {0xbd, 0x03, 0x00, 0x06, 0x00, 0x09, 0x00, 0x0c, 0x00, 0x0f, 0x00, 0x15, 0x00, 0x21, 0x00}},
+    {0x39, 4, {0xb0, 0x00, 0x61, 0xbd}},
+    {0x39, 10, {0xbd, 0x04, 0x00, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x74}},
+    {0x39, 4, {0xb0, 0x00, 0x12, 0xbd}},
+    {0x39, 2, {0xbd, 0x01}},
+    {0x39, 4, {0xb0, 0x00, 0x16, 0xbd}},
+    {0x39, 3, {0xbd, 0x00, 0x00}},
+    {0x39, 2, {0xbd, 0x21}},
+    {0x39, 2, {0x60, 0x00}},
+    {0x39, 2, {0xf7, 0x0f}},
+    {0x39, 3, {0xf0, 0xa5, 0xa5}},
+};
+constexpr unsigned kPackets = sizeof(kSequence) / sizeof(kSequence[0]);
+// The short way: unlock, rate, apply, lock.
+constexpr uint8_t kShort[] = {11, 26, 27, 28};
 
-// Four DCS long writes in the controller's embedded form: header (length | type 0x39 << 16 | long, last << 24), then the bytes padded with ff.
-constexpr unsigned kWords = 8;
-inline void encode(unsigned hz, uint32_t (&words)[kWords]) {
-    const uint32_t more = 0x40390000u, last = 0xc0390000u;
-    words[0] = more | 3; words[1] = 0xff5a5af0u;
-    words[2] = more | 2; words[3] = hz == 120 ? 0xffff0060u : 0xffff0160u;
-    words[4] = more | 2; words[5] = 0xffff0ff7u;
-    words[6] = last | 3; words[7] = 0xffa5a5f0u;
+// One packet in the controller's embedded form, marked last: header (length or the two bytes, type << 16, long | last << 24), then the
+// bytes of a long write padded with ff. The rate byte is filled in here. Returns the words used.
+constexpr unsigned kMaxWords = 6;
+inline unsigned encode(const Packet &p, unsigned hz, uint32_t (&words)[kMaxWords]) {
+    uint8_t bytes[16];
+    for (unsigned i = 0; i < 16; ++i) bytes[i] = i < p.length ? p.bytes[i] : 0xff;
+    if (bytes[0] == 0x60 && p.length == 2) bytes[1] = hz == 120 ? 0x00 : 0x01;
+    if (p.type == 0x15) {words[0] = 0x80150000u | bytes[0] | uint32_t(bytes[1]) << 8; return 1;}
+    words[0] = 0xc0390000u | p.length;
+    const unsigned data = (p.length + 3u) / 4u;
+    for (unsigned w = 0; w < data; ++w)
+        words[1 + w] = bytes[4 * w] | uint32_t(bytes[4 * w + 1]) << 8 | uint32_t(bytes[4 * w + 2]) << 16 | uint32_t(bytes[4 * w + 3]) << 24;
+    return 1 + data;
 }
 
 class Switch {
     Io io_;
     Result &r_;
+    uint32_t setup_[6] = {};
     uint32_t dsi(uint32_t at) {return io_.dsiRead(io_.context, at);}
     void dsi(uint32_t at, uint32_t value) {io_.dsiWrite(io_.context, at, value);}
     uint32_t intf(uint32_t at) {return io_.intfRead(io_.context, at);}
     void intf(uint32_t at, uint32_t value) {io_.intfWrite(io_.context, at, value);}
     uint64_t now() {return io_.nowNs(io_.context);}
 
-    // Frames sent per second, x1000, over at least 16 frames: from one change of the frame count to a later one. 0: no frames.
-    uint32_t measure() {
-        const uint64_t limit = now() + 1000000000ull;
+    // Frames sent per second, x1000, over at least 16 frames: from one change of the frame count to a later one. 0: too few within 0.6 s.
+    uint32_t frames() {
+        const uint64_t limit = now() + 600000000ull;
         const uint32_t idle = intf(kFrameCount);
         uint32_t first = idle;
         while (first == idle) {
@@ -95,6 +144,21 @@ class Switch {
             if (count - first >= 16) return uint32_t(uint64_t(count - first) * 1000000000000ull / (at - began));
             if (at > limit) return 0;
         }
+    }
+    // The panel's tear signals per second, x1000, from the rising edges seen on its pin in 150 ms. 0: none seen.
+    uint32_t tears(uint32_t *pulseUs = nullptr) {
+        const uint64_t limit = now() + 150000000ull;
+        uint64_t first = 0, last = 0;
+        unsigned edges = 0;
+        bool previous = true;
+        for (uint64_t at = now(); at < limit; at = now()) {
+            const bool level = io_.tearPin(io_.context);
+            if (level && !previous) {if (!edges++) first = at; last = at;}
+            if (!level && previous && edges == 1 && pulseUs) *pulseUs = uint32_t((at - first) / 1000);
+            previous = level;
+            io_.delayUs(io_.context, 3);
+        }
+        return edges < 3 ? 0 : uint32_t(uint64_t(edges - 1) * 1000000000000ull / (last - first));
     }
     // The link's shortest busy stretch over the next frames, in us: how long one frame takes to send. 0: not seen.
     uint32_t busyTime() {
@@ -115,36 +179,26 @@ class Switch {
         }
         return best;
     }
-    // Waits for the end of a frame, so the commands go into the gap before the next one.
-    bool waitGap() {
-        const uint64_t limit = now() + 60000000ull;
-        bool busy = false;
-        while (now() < limit) {
-            const bool current = (dsi(kDsiStatus) & kMdpBusy) != 0;
-            if (busy && !current) return true;
-            busy = current;
-            io_.delayUs(io_.context, 5);
-        }
-        return false;
-    }
     void clearDone() {dsi(kDsiInterrupt, (dsi(kDsiInterrupt) & kInterruptMasks) | kDmaDone);}
+    void snapshot() {r_.dsiStatus = dsi(kDsiStatus); r_.dsiInterrupt = dsi(kDsiInterrupt); r_.dsiAck = dsi(kDsiAck);}
     bool idle() {
         return !(dsi(kDsiStatus) & (kDmaBusy | kMdpBusy)) && !(dsi(kDsiPattern) & 7u) && (dsi(kDsiControl) & 1u) &&
                !(dsi(kDsiInterrupt) & kErrorPending) && !(dsi(kDsiAck) & kAckErrors);
     }
-    uint32_t send(unsigned hz) {
-        uint32_t words[kWords];
-        encode(hz, words);
-        if (!waitGap() || !idle()) return kNoGap;
+    uint32_t sendPacket(const Packet &packet, unsigned hz, bool lowPower) {
+        uint32_t words[kMaxWords] = {};
+        const unsigned count = encode(packet, hz, words);
+        if (!idle()) return kLinkBusy;
         const uint32_t dma = dsi(kDsiDmaControl), length = dsi(kDsiDmaLength), trigger = dsi(kDsiTrigger), pattern = dsi(kDsiPattern),
                        control = dsi(kDsiControl);
         if (!(control & kCommandEnable)) dsi(kDsiControl, control | kCommandEnable);
         clearDone();
         dsi(kDsiTrigger, (trigger & ~kTriggerMask) | 4u);         // software trigger
         dsi(kDsiPattern, pattern | kPatternMask);                 // commands come from the FIFO
-        for (uint32_t word : words) dsi(kDsiPatternData, word);
-        dsi(kDsiDmaControl, (dma & ~kDmaMask) | (1u << 28));      // embedded packet headers, high speed as the device tree asks
-        dsi(kDsiDmaLength, kWords * 4);
+        for (unsigned i = 0; i < count; ++i) dsi(kDsiPatternData, words[i]);
+        if (count & 1u) dsi(kDsiPatternData, 0);                  // the FIFO takes pairs
+        dsi(kDsiDmaControl, (dma & ~kDmaMask) | kEmbedded | (lowPower ? kLowPower : 0));
+        dsi(kDsiDmaLength, count * 4);
         dsi(kDsiDmaTrigger, 1);
         const uint64_t limit = now() + 50000000ull;
         while (!(dsi(kDsiInterrupt) & kDmaDone) || (dsi(kDsiStatus) & kDmaBusy)) {
@@ -164,31 +218,48 @@ class Switch {
         dsi(kDsiDmaLength, length);
         dsi(kDsiTrigger, (dsi(kDsiTrigger) & ~kTriggerMask) | (trigger & kTriggerMask));
         dsi(kDsiPattern, (dsi(kDsiPattern) & ~kPatternMask) | (pattern & kPatternMask));
-        if (!(control & kCommandEnable) && !(dsi(kDsiStatus) & kMdpBusy)) dsi(kDsiControl, dsi(kDsiControl) & ~kCommandEnable);
+        if (!(control & kCommandEnable)) dsi(kDsiControl, dsi(kDsiControl) & ~kCommandEnable);
         return bad ? kSendError : kOk;
     }
-    // The tear check's line rate: XO / (total lines x rate). Changed with the tear pin off and no frame on its way.
-    bool setTear(uint32_t wanted) {
+    // A sequence with the automatic refresh stopped. A reported link error does not end it (what the panel then does decides); a transfer
+    // that never ends does.
+    uint32_t send(unsigned hz, bool whole, bool lowPower, uint32_t *sent) {
+        uint32_t worst = kOk;
+        *sent = 0;
+        intf(kAutorefresh, r_.autorefresh & ~kRefreshOn);
+        io_.sleepMs(io_.context, 40);                             // the frame on its way ends
+        for (unsigned i = 0; i < (whole ? kPackets : sizeof(kShort)); ++i) {
+            const uint32_t error = sendPacket(kSequence[whole ? i : kShort[i]], hz, lowPower);
+            if (error) worst = error;
+            if (error == kSendTimeout || error == kLinkBusy) break;
+            ++*sent;
+        }
+        intf(kAutorefresh, r_.autorefresh);
+        io_.sleepMs(io_.context, 40);
+        return worst;
+    }
+    // The tear check's line rate. Changed with the pin off and no frame on its way.
+    void setTear(uint32_t count, const uint32_t *setup) {
         const uint32_t before = intf(kTearCount0);
-        if (before == wanted) return true;
         intf(kTearCount0, before & ~kTearPin);
-        bool drained = false;
-        for (unsigned i = 0; i < 400 && !drained; ++i) {
+        for (unsigned i = 0; i < 400; ++i) {
             io_.delayUs(io_.context, 50);
             const uint32_t line = intf(kTearLine) & 0xffffu;
-            drained = !line || line >= kHeight;
+            if (!line || line >= kHeight) break;
         }
-        if (!drained) {intf(kTearCount0, before); return false;}
-        intf(kTearCount0, wanted & ~kTearPin);
-        intf(kTearCount0, wanted);
-        return intf(kTearCount0) == wanted;
+        for (unsigned i = 0; setup && i < 6; ++i) intf(kTearSetup[i], setup[i]);
+        intf(kTearCount0, count & ~kTearPin);
+        intf(kTearCount0, count);
     }
     uint32_t fail(uint32_t error) {r_.error = error; return r_.hz;}
-    static bool near(uint32_t milliHz, unsigned hz) {return milliHz > hz * 920u && milliHz < hz * 1080u;}
-    void snapshot() {r_.dsiStatus = dsi(kDsiStatus); r_.dsiInterrupt = dsi(kDsiInterrupt); r_.dsiAck = dsi(kDsiAck);}
+    uint32_t done(unsigned way, uint32_t rate, uint32_t tear) {
+        r_.way = way; r_.frameAfter = rate; r_.tearAfter = tear; r_.hz = 120; r_.error = kOk;
+        return r_.hz;
+    }
 
 public:
     Switch(const Io &io, Result &result) : io_(io), r_(result) {}
+    static bool near(uint32_t milliHz, unsigned hz) {return milliHz > hz * 920u && milliHz < hz * 1080u;}
     // Puts the panel at 120 Hz and returns the rate it then runs at. Reads only, until every check has passed; undone if the panel does
     // not take 120 frames a second afterwards.
     uint32_t run(unsigned hz) {
@@ -196,40 +267,55 @@ public:
         r_.hz = 60;
         if (hz != 120) return fail(kBadRate);
         r_.autorefresh = intf(kAutorefresh);
-        r_.tearBefore = r_.tearAfter = intf(kTearCount0);
+        for (unsigned i = 0; i < kTearWords; ++i) r_.tear[i] = intf(kTearBase + 4 * i);
+        for (unsigned i = 0; i < 6; ++i) setup_[i] = intf(kTearSetup[i]);
+        const uint32_t slow = intf(kTearCount0);
         if (dsi(kDsiVersionReg) != kDsiVersion26) return fail(kDsiVersion);
         snapshot();
-        if (!(r_.dsiStatus != 0xffffffffu && (dsi(kDsiControl) & 1u) && !(r_.dsiAck & kAckErrors) && !(r_.dsiInterrupt & kErrorPending)))
+        r_.dsiDma = dsi(kDsiDmaControl); r_.dsiTrigger = dsi(kDsiTrigger);
+        if (r_.dsiStatus == 0xffffffffu || !(dsi(kDsiControl) & 1u) || (r_.dsiAck & kAckErrors) || (r_.dsiInterrupt & kErrorPending))
             return fail(kDsiState);
-        if (r_.autorefresh != 0x80000001u) return fail(kNoAutorefresh);
-        r_.milliHzBefore = measure();
-        if (!r_.milliHzBefore) return fail(kNoFrames);
+        if (r_.autorefresh != (kRefreshOn | 1u)) return fail(kNoAutorefresh);
+        r_.frameBefore = frames();
+        if (!r_.frameBefore) return fail(kNoFrames);
         r_.busyUs = busyTime();
-        if (near(r_.milliHzBefore, 120)) {r_.milliHzAfter = r_.milliHzBefore; r_.hz = 120; return r_.hz;}   // already there
-        if (!(r_.tearBefore & kTearPin)) return fail(kNoTearPin);
-        const uint32_t count = r_.tearBefore & kTearCountMask;
-        if (count < tearCount(60) * 9 / 10 || count > tearCount(60) * 11 / 10) return fail(kTearCount);
+        r_.tearBefore = tears(&r_.pulseUs);
+        if (near(r_.frameBefore, 120)) return done(0, r_.frameBefore, r_.tearBefore);   // already there
+        if (!(slow & kTearPin)) return fail(kNoTearPin);
+        const uint32_t count = slow & kTearCountMask;                                   // 19.2 MHz / (lines x 60): 100 for 3200 lines
+        if (count < 88 || count > 110) return fail(kTearCount);
         if (!r_.busyUs || r_.busyUs > kMaxBusyUs) return fail(kLinkTooSlow);
+        const uint32_t fast = (slow & ~kTearCountMask) | count / 2;
+        // fuxi's setup for 120 Hz with this panel's lines, in kTearSetup's order.
+        const uint32_t wide[6] = {kTotalLines * 2, kHeight + 5, kHeight, (4u << 16) | 4u, kHeight, kHeight + 1};
 
-        // What the panel then does decides, not what the link reported: a reported error with 120 frames a second is a success.
-        const uint32_t fast = (r_.tearBefore & ~kTearCountMask) | tearCount(120);
-        r_.sendError = send(120);
-        if (r_.sendError != kSendError) snapshot();
-        if (r_.sendError == kNoGap) return fail(kNoGap);
-        const bool tuned = setTear(fast);
-        io_.sleepMs(io_.context, 60);
-        r_.milliHzAfter = measure();
-        r_.tearAfter = intf(kTearCount0);
-        if (tuned && near(r_.milliHzAfter, 120)) {r_.hz = 120; return r_.hz;}
-        const uint32_t error = !tuned ? kTearWrite : r_.sendError ? r_.sendError : kRateNotReached;
-        if (error == kSendTimeout) {setTear(r_.tearBefore); r_.tearAfter = intf(kTearCount0); return fail(error);}
-        const uint32_t undone = send(60);
-        const bool tear = setTear(r_.tearBefore);
-        io_.sleepMs(io_.context, 60);
-        r_.milliHzAfter = measure();
-        r_.tearAfter = intf(kTearCount0);
-        r_.restored = !undone && tear && near(r_.milliHzAfter, 60);
-        if (near(r_.milliHzAfter, 120)) r_.hz = 120;              // could not be undone: report what the panel does
+        uint32_t error = kPanelStayed;
+        for (unsigned n = 0; n < kWays; ++n) {
+            Way &w = r_.ways[n];
+            w.error = send(120, n > 0, n == 2, &w.sent);
+            if (w.error == kSendTimeout) {error = kSendTimeout; break;}
+            w.tearMilliHz = tears();
+            // A readable pin that still says 60: the panel did not take it. No signal on the pin before either: the frames decide.
+            if (r_.tearBefore && !near(w.tearMilliHz, 120)) continue;
+            setTear(fast, nullptr);
+            w.frameMilliHz = frames();
+            if (near(w.frameMilliHz, 120)) return done(n + 1, w.frameMilliHz, w.tearMilliHz);
+            if (r_.tearBefore) {
+                setTear(fast, wide);
+                w.wideMilliHz = frames();
+                if (near(w.wideMilliHz, 120)) return done(n + 1, w.wideMilliHz, w.tearMilliHz);
+            }
+            setTear(slow, setup_);
+            if (r_.tearBefore) {error = kFramesStayed; break;}                          // the panel is there: no other command helps
+        }
+        if (error != kSendTimeout) {
+            uint32_t sent = 0;
+            const uint32_t undone = send(60, true, false, &sent);
+            r_.tearAfter = tears();
+            r_.frameAfter = frames();
+            r_.restored = !undone && near(r_.frameAfter, 60) && (!r_.tearBefore || near(r_.tearAfter, 60));
+        }
+        snapshot();
         return fail(error);
     }
 };

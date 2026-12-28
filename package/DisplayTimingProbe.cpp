@@ -89,6 +89,9 @@ uint32_t dsiRead(void *c, uint32_t at) {const uint32_t v = static_cast<volatile 
 void dsiWrite(void *c, uint32_t at, uint32_t v) {static_cast<volatile uint32_t **>(c)[0][at / 4] = v; __asm__ volatile("dsb oshst" ::: "memory");}
 uint32_t intfRead(void *c, uint32_t at) {const uint32_t v = static_cast<volatile uint32_t **>(c)[1][at / 4]; __asm__ volatile("dmb oshld" ::: "memory"); return v;}
 void intfWrite(void *c, uint32_t at, uint32_t v) {static_cast<volatile uint32_t **>(c)[1][at / 4] = v; __asm__ volatile("dsb oshst" ::: "memory");}
+// GPIO 86, the panel's tear signal (device tree: qcom,platform-te-gpio, function mdp_vsync): bit 0 of its input register is the pin's level.
+constexpr uint64_t kTearGpio = 0xf100000 + 0x1000 * 86;
+bool tearPin(void *c) {const uint32_t v = static_cast<volatile uint32_t **>(c)[2][1]; __asm__ volatile("dmb oshld" ::: "memory"); return v & 1;}
 void delayUs(void *, unsigned us) {IODelay(us);}
 void sleepMs(void *, unsigned ms) {IOSleep(ms);}
 uint64_t nowNs(void *) {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns;}
@@ -96,11 +99,14 @@ uint64_t nowNs(void *) {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolu
 zeus_panel::Result gPanel;
 unsigned setUpPanel() {
     unsigned hz = 60, wanted = 0;
-    IODeviceMemory *mdpMemory = IODeviceMemory::withRange(kMdp, kMdpBytes), *dsiMemory = IODeviceMemory::withRange(0xae94000, 0x400);
+    IODeviceMemory *mdpMemory = IODeviceMemory::withRange(kMdp, kMdpBytes), *dsiMemory = IODeviceMemory::withRange(0xae94000, 0x400),
+                   *pinMemory = IODeviceMemory::withRange(kTearGpio, 0x1000);
     IOMemoryMap *mdpMap = mdpMemory ? mdpMemory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     IOMemoryMap *dsiMap = dsiMemory ? dsiMemory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (mdpMemory) mdpMemory->release();
+    IOMemoryMap *pinMap = pinMemory ? pinMemory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (dsiMemory) dsiMemory->release();
+    if (pinMemory) pinMemory->release();
     if (mdpMap) {
         volatile uint32_t *m = reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
         for (unsigned i = 0; i < 2; ++i) {
@@ -110,19 +116,30 @@ unsigned setUpPanel() {
             if (before & 0x80000000u) {*reg = 0x80000000u | gAutorefresh; __asm__ volatile("dsb sy" ::: "memory");}
             native_dpu_autorefresh[2 * i + 1] = *reg;
         }
-        if (PE_parse_boot_argn("panel-hz", &wanted, sizeof wanted) && wanted && dsiMap) {
-            volatile uint32_t *blocks[2] = {reinterpret_cast<volatile uint32_t *>(dsiMap->getVirtualAddress()), m + kIntf[0] / 4};
-            const zeus_panel::Io io = {blocks, dsiRead, dsiWrite, intfRead, intfWrite, delayUs, sleepMs, nowNs};
+        if (PE_parse_boot_argn("panel-hz", &wanted, sizeof wanted) && wanted && dsiMap && pinMap) {
+            volatile uint32_t *blocks[3] = {reinterpret_cast<volatile uint32_t *>(dsiMap->getVirtualAddress()), m + kIntf[0] / 4,
+                                            reinterpret_cast<volatile uint32_t *>(pinMap->getVirtualAddress())};
+            const zeus_panel::Io io = {blocks, dsiRead, dsiWrite, intfRead, intfWrite, tearPin, delayUs, sleepMs, nowNs};
+            const uint64_t began = nowNs(nullptr);
             hz = zeus_panel::Switch(io, gPanel).run(wanted);
             const zeus_panel::Result &p = gPanel;
-            IOLog("zeus-panel: asked %u Hz, runs at %u Hz; error %u send %u restored %u; frames/s before %u.%03u after %u.%03u; link busy %u us a "
-                  "frame; tear %#x -> %#x autorefresh %#x\n", wanted, hz, p.error, p.sendError, p.restored, p.milliHzBefore / 1000,
-                  p.milliHzBefore % 1000, p.milliHzAfter / 1000, p.milliHzAfter % 1000, p.busyUs, p.tearBefore, p.tearAfter, p.autorefresh);
-            IOLog("zeus-panel: dsi status %#x interrupt %#x ack %#x\n", p.dsiStatus, p.dsiInterrupt, p.dsiAck);
+            IOLog("zeus-panel: asked %u Hz, runs at %u Hz (way %u, error %u, restored %u, %llu ms); mHz: frames %u -> %u, tear pin %u -> %u\n",
+                  wanted, hz, p.way, p.error, p.restored, (unsigned long long)((nowNs(nullptr) - began) / 1000000), p.frameBefore, p.frameAfter,
+                  p.tearBefore, p.tearAfter);
+            for (unsigned n = 0; n < zeus_panel::kWays; ++n)
+                if (const zeus_panel::Way &w = p.ways[n]; w.sent || w.error)
+                    IOLog("zeus-panel: way %u: sent %u error %u; mHz: tear pin %u, frames %u, second setup %u\n", n + 1, w.sent, w.error,
+                          w.tearMilliHz, w.frameMilliHz, w.wideMilliHz);
+            IOLog("zeus-panel: link busy %u us a frame, tear pulse %u us, refresh %#x; dsi status %#x interrupt %#x ack %#x dma %#x trigger %#x\n",
+                  p.busyUs, p.pulseUs, p.autorefresh, p.dsiStatus, p.dsiInterrupt, p.dsiAck, p.dsiDma, p.dsiTrigger);
+            const uint32_t *t = p.tear;
+            IOLog("zeus-panel: tear 280: %x %x %x %x | 290: %x %x %x %x | 2a0: %x %x %x %x | 2b0: %x %x %x\n", t[0], t[1], t[2], t[3], t[4], t[5],
+                  t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14]);
         }
     }
     OSSafeReleaseNULL(mdpMap);
     OSSafeReleaseNULL(dsiMap);
+    OSSafeReleaseNULL(pinMap);
     return hz;
 }
 unsigned gPanelState, gPanelHz;   // state: 0 not asked, 1 being set up, 2 known

@@ -127,7 +127,7 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,ui
 struct OriginalLegacySwapRequest;
 struct OriginalLegacyStateRequest {{uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];}};
 static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
-static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']};
+static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
@@ -155,6 +155,11 @@ public:
  const OriginalLegacySwapRequest *pendingSwapRequest() const {{
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+{D['head']},sizeof(request));return request;
+ }}
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+kRequestNext,sizeof(next));return next;
  }}
  // Tail queue: head {D['head']}, tail pointer {D['tail']}, each request's next {R['next']} and previous-link {R['prev']}; the head moves
  // to the current-swap slot {D['current']} for the original completion body.
@@ -465,6 +470,29 @@ void sheng_usb_probe(void) {}
 // GPU (2026-11-22, as the 27 builder): the Adreno driver core (CONFIG_XNU_NATIVE_ADRENO, build-zeus-adreno.py) defines the trace and
 // the published service; while no GPU is published every frame is already written when its swap arrives (submitted == retired).
 // iokit_physical_descriptor_close_notify comes from the kernel (patches/xnu-12377/gpupool-device-pager-close.patch).
+// UniXNU 45d3308c hooks of board parts zeus does not have: each answers as if absent (no DPU backend, no UBWC companions, no sleep).
+bool native_dpu_ubwc_ready(void) {return false;}
+bool native_dpu_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+bool native_dpu_query_ubwc_surface(uint64_t,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+bool native_dpu_ubwc_companion_matches(uint64_t,const IOMemoryDescriptor *,bool active) {return !active;}
+void native_dpu_set_scanout_slot(unsigned,uint64_t) {}
+uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}
+uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}
+uint64_t native_legacy_surface_plane_width(OSObject *,uint32_t) {return 0;}
+uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) {return 0;}
+uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {return 0;}
+uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}
+OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}
+IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
+IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+void sheng_gpu_note_display_wait(void) {}
+void sheng_sched_note_gpu_client_thread(void) {}
+bool sheng_sched_has_active_gpu_render(void) {return false;}
+volatile uint32_t sheng_system_sleeping=0,native_external_display_active=0;
+void native_aks_call_detail(uint32_t,uint32_t,uint64_t,int32_t) {}
+int native_aks_per_user_not_found(void) {return -1;}
+int native_aks_soft_screen_lock(void) {return -1;}
 IOService *native_adreno_published_service();
 bool native_adreno_fences_detail_driver(uint32_t *,uint32_t *,uint32_t *);
 bool native_adreno_fences_driver(uint32_t *,uint32_t *);

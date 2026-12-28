@@ -1,8 +1,8 @@
 diff --git a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
-index cd2a9e0..47cf765 100644
+index fb997ced..7a0328a6 100644
 --- a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
 +++ b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
-@@ -128,6 +128,78 @@ STATIC EFI_BLOCK_IO_PROTOCOL  mBlockIo = {
+@@ -208,6 +208,78 @@ STATIC EFI_BLOCK_IO_PROTOCOL  mBlockIo = {
    RamBlockFlush
  };
  
@@ -81,7 +81,7 @@ index cd2a9e0..47cf765 100644
  STATIC
  VOID
  PublishInitrd (
-@@ -166,6 +238,25 @@ PublishInitrd (
+@@ -253,6 +325,25 @@ PublishInitrd (
      return;
    }
  
@@ -104,6 +104,6 @@ index cd2a9e0..47cf765 100644
 +    }
 +  }
 +
-   //
-   // The bootloader does not always end the initrd on a sector boundary: the
-   // nubia NX769J hands over an end address whose low bits are 0x430. Round the
+   mRamBase = (UINT8 *)(UINTN)Start;
+   mSourceBytes = (UINTN)(End - Start);
+   mLogicalBytes = End - Start;

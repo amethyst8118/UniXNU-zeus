@@ -1,0 +1,105 @@
+diff --git a/NativeAdrenoCpu.cpp b/NativeAdrenoCpu.cpp
+index 6209cd4..0ec42b5 100644
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -2,6 +2,7 @@
+ #include "NativeAdrenoMemory.h"
+ #include "NativeAdrenoPool.h"
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
+ #include <kern/cpu_data.h>
+ #include <vm/vm_map.h>
+ #include <mach/vm_param.h>
+@@ -399,6 +400,10 @@ void *NativeAdrenoPoolMapRange(uint64_t physical,size_t bytes,void **owner)
+ /* The run each CPU is zero-filling (physical address, bytes), 0 between fills: a store the system refuses panics in the fill, and
+  * the board's panic record names the run. */
+ extern "C" {volatile uint64_t native_adreno_pool_scrubbing[16][2];}
++/* zeus: the stage-1 attributes of the first scrub mapping (PAR_EL1 after AT S1E1W: bit 0 fault, [63:56] the MAIR attribute, 0x44 normal
++ * non-cacheable), and scrubs made. A bzero of a pool run panicked on its first DC ZVA (alignment fault: the memory behaved as Device), so
++ * the fill is plain aligned 64-bit stores, which either memory type takes. */
++extern "C" {volatile uint64_t native_adreno_pool_scrub_par[2];}
+ extern "C" int cpu_number(void);
+ IOReturn NativeAdrenoPoolScrub(void *mapping,size_t bytes,bool drop_lines)
+ {
+@@ -415,7 +420,15 @@ IOReturn NativeAdrenoPoolScrub(void *mapping,size_t bytes,bool drop_lines)
+     if(!status) {
+         volatile uint64_t *const mine=native_adreno_pool_scrubbing[(unsigned)cpu_number()&15];
+         mine[1]=bytes;mine[0]=physical;
+-        bzero(address,bytes);
++        if(!native_adreno_pool_scrub_par[1]) {
++            uint64_t par=0;
++            __asm__ volatile("at s1e1w, %1\n isb\n mrs %0, par_el1":"=r"(par):"r"(address):"memory");
++            native_adreno_pool_scrub_par[0]=par;
++            IOLog("adreno pool: scrub mapping of 0x%llx: PAR_EL1 0x%llx\n",(unsigned long long)physical,(unsigned long long)par);
++        }
++        native_adreno_pool_scrub_par[1]=native_adreno_pool_scrub_par[1]+1;
++        volatile uint64_t *const words=static_cast<volatile uint64_t *>(address);
++        for(size_t i=0;i<bytes/8;i+=8) {words[i]=0;words[i+1]=0;words[i+2]=0;words[i+3]=0;words[i+4]=0;words[i+5]=0;words[i+6]=0;words[i+7]=0;}
+         __asm__ volatile("dsb sy":::"memory");
+         mine[0]=0;
+     }
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index b245a66..e3cc1a5 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -462,14 +462,23 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cook
+ }
+ /* msm's hangcheck timer: every DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms, msm_gpu.h) the ring is checked for progress; a hang restarts the
+  * GPU through the board's hook and replays the other submissions (recover_worker). Without a hook a hang is only counted. */
++/* zeus: while the context bank holds a translation fault the check looks every 50 ms and skips the progress retries, so a fault ends in
++ * ~0.1 s instead of ~2 s of frozen UI. [0] looks that saw a fault, [1] unused. */
++extern "C" {volatile uint32_t native_adreno_fault_fast[2];}
+ static void nativeAdrenoHangcheck(void *,wait_result_t)
+ {
++    bool faulted=false;
+     for(;;) {
+-        IOSleep(500);
++        IOSleep(faulted?50:500);
+         IOLockLock(g.lock);
+         waitRetireIdleLocked();
++        {
++            uint32_t seen[4]={};
++            faulted=g.vm && !g.vm->faultState(seen) && (seen[0]&0x1fe);
++            if(faulted)native_adreno_fault_fast[0]=native_adreno_fault_fast[0]+1;
++        }
+         bool hung=false;
+-        const IOReturn checked=g.submit?g.submit->hangCheck(&hung):kIOReturnSuccess;
++        const IOReturn checked=g.submit?g.submit->hangCheck(&hung,faulted):kIOReturnSuccess;
+         static IOReturn last_check=0;
+         if(checked && checked!=last_check) {
+             char text[88];
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index d61b6ac..6c3dfdc 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -1871,7 +1871,7 @@ bool NativeAdrenoSubmit::madeProgress()
+     ++progress_retries_;
+     return true;
+ }
+-IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
++IOReturn NativeAdrenoSubmit::hangCheck(bool *hung,bool faulted)
+ {
+     if(!hung)return kIOReturnBadArgument;*hung=false;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+@@ -1913,7 +1913,7 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
+     uint32_t fence=0;
+     if(r->observeFence(last,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
+     if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}
+-    if(fence>=last || madeProgress())return kIOReturnSuccess;
++    if(fence>=last || (!faulted && madeProgress()))return kIOReturnSuccess;
+     progress_retries_=0;++stats_.hangs;*hung=true;
+     /* Where the CP stopped, before the restart clears it. */
+     native_adreno_stall_hang=0;
+diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
+index 78e0df4..94881ab 100644
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -363,7 +363,7 @@ public:
+      * since the last check while work is pending and the CP made no progress either (a6xx_progress: IB1/IB2 base and remaining words, at
+      * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). A stranded job or a dead switch still in
+      * flight also requests recovery, even if the newest fence has completed. */
+-    IOReturn hangCheck(bool *hung);
++    IOReturn hangCheck(bool *hung,bool faulted=false);
+     /* A fault or hang retires the guilty fence and replays later jobs. A scheduling rescue replays every unfinished job from
+      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
+      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */

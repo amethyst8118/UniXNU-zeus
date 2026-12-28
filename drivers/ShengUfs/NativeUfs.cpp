@@ -1605,6 +1605,13 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', asked);
   return ok;
 }
+// RamBlock's scatter read (UniXNU 45d3308c, drivers/RamBlock NativeUfsStoreRun: same layout). One run after another through the reviewed
+// single read; nonzero when every run succeeded.
+struct NativeUfsStoreRun {uint64_t rel;uint32_t blocks;void *dst;};
+extern "C" int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
+  for (uint32_t i = 0; i < count; ++i) if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+  return 1;
+}
 
 static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {

@@ -1,6 +1,8 @@
---- a/osfmk/arm/cpuid.c	2026-11-17 22:07:45
-+++ b/osfmk/arm/cpuid.c	2026-11-17 22:07:45
-@@ -516,6 +516,15 @@
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 6d0a402..9b8dfdd 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -542,6 +542,15 @@ do_cacheid(void)
  		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
  	}
  
@@ -15,4 +17,4 @@
 +
  	if (cpuid_cache_info_p->c_unified == 0) {
  		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
- 		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+ 		uint32_t i_linesz = 0, i_assoc = 0, i_numsets = 0;

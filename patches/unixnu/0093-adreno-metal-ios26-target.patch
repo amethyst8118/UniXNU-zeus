@@ -1,16 +1,51 @@
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index d74095b7..7a9ce100 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
+ PIN = json.loads((ROOT / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']['commit']
+ SOURCE = ROOT / '.cache/gpu-reference/metal2vulkan'
+ parser = argparse.ArgumentParser(description=__doc__)
+-parser.add_argument('--target', choices=['ios', 'ios27', 'macos27', 'host'], default='ios')
++parser.add_argument('--target', choices=['ios', 'ios26', 'ios27', 'macos27', 'host'], default='ios')
+ parser.add_argument('--source', type=Path, default=SOURCE, help='Use an exact pinned translator checkout and reuse its Cargo cache')
+ parser.add_argument('--manifest-only', action='store_true',
+                     help='write build/adreno-metal-bridge/Cargo.toml (patched source, fixtures) and stop before cargo, for `cargo fetch`')
+@@ -118,8 +118,8 @@ manifest.write_text('\n'.join([
+ if args.manifest_only:
+     print(manifest)
+     raise SystemExit(0)
+-triple = {'ios': 'aarch64-apple-ios', 'ios27': 'arm64e-apple-ios', 'macos27': 'arm64e-apple-darwin', 'host': 'aarch64-apple-darwin'}[args.target]
+-ARM64E = args.target in ('ios27', 'macos27')
++triple = {'ios': 'aarch64-apple-ios', 'ios26': 'arm64e-apple-ios', 'ios27': 'arm64e-apple-ios', 'macos27': 'arm64e-apple-darwin', 'host': 'aarch64-apple-darwin'}[args.target]
++ARM64E = args.target in ('ios26', 'ios27', 'macos27')
+ # arm64e has no prebuilt std: it is built from rust-src (RUSTC_BOOTSTRAP for -Z); the iPadOS 27 processes that load the plugin are arm64e.
+ cargo_path = shutil.which('cargo') or str(Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'bin/cargo')
+ if not Path(cargo_path).is_file():
+@@ -141,7 +141,7 @@ identity = dict(target=args.target, translator=PIN, source_tree=states[-1], comp
+                     'ycbcr': ROOT / 'drivers/AdrenoMetal/shaders/ycbcr_convert.ll'}.items()})
+ final = out / args.target / 'libadreno_metal_bridge.a'
+ final.parent.mkdir(exist_ok=True)
+-env = dict(os.environ, NMB_COMPONENT_ID=component_id, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), NMB_SCANOUT_AIR=str(scanout_air), NMB_YCBCR_AIR=str(ycbcr_air), IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0', MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
++env = dict(os.environ, NMB_COMPONENT_ID=component_id, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), NMB_SCANOUT_AIR=str(scanout_air), NMB_YCBCR_AIR=str(ycbcr_air), IPHONEOS_DEPLOYMENT_TARGET='26.0' if args.target == 'ios26' else '27.0' if args.target == 'ios27' else '17.0', MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
+ if ARM64E:
+     env['RUSTC_BOOTSTRAP'] = '1'
+ if args.check_only:
+diff --git a/scripts/build-adreno-metal-plugin.py b/scripts/build-adreno-metal-plugin.py
+index 22714721..35694cc9 100644
 --- a/scripts/build-adreno-metal-plugin.py
 +++ b/scripts/build-adreno-metal-plugin.py
-@@ -17,15 +17,16 @@
- 
- ROOT = Path(__file__).resolve().parents[1]
+@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
  # --target ios27: the arm64e build for iPadOS 27 (24A446), whose render server is an arm64e process.
-+# --target ios26 (zeus): the same arm64e build for iOS 26.5.2 (23F84, iPhone17,2), deployment 26.0.
  # --target macos27: the arm64e build for macOS 27 (26C5035r), in the macOS bundle layout (Contents/MacOS).
  parser = argparse.ArgumentParser(description=__doc__)
 -parser.add_argument('--target', choices=('ios', 'ios27', 'macos27'), default='ios')
 +parser.add_argument('--target', choices=('ios', 'ios26', 'ios27', 'macos27'), default='ios')
  parser.add_argument('--no-replay', action='store_true', help='omit the optional host simulation capture used by diagnostic probes')
- args = parser.parse_args()
+ parser.add_argument('--translator-source', type=Path, help='use an existing pinned and patched translator checkout')
+ parser.add_argument('--reuse-bridge', action='store_true', help='reuse the matching Rust archive for a frontend relink')
+@@ -32,8 +32,8 @@ args = parser.parse_args()
+ PAGESIZE = str(args.pagesize)
  MACOS = args.target == 'macos27'
  # IOS27 marks the arm64e builds (iPadOS 27 and macOS 27): pointer authentication, the PAC bridge and the arm64e checks.
 -IOS27 = args.target in ('ios27', 'macos27')
@@ -20,7 +55,7 @@
  bundle = OUT / 'NativeAdrenoMetal.bundle'
  # macOS bundles keep the executable in Contents/MacOS; Turnip stays beside it (turnip::libraryPath).
  contents = bundle / 'Contents' if MACOS else bundle
-@@ -37,7 +38,7 @@
+@@ -45,7 +45,7 @@ if OUT.exists():
  code_dir.mkdir(parents=True)
  resources.mkdir(parents=True, exist_ok=True)
  sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx' if MACOS else 'iphoneos', '--show-sdk-path'], text=True).strip()
@@ -29,47 +64,33 @@
          '-fstack-protector-strong']
  source_hash = hashlib.sha256()
  for path in sorted((ROOT / 'drivers/AdrenoMetal').rglob('*')):
-@@ -120,7 +121,7 @@
+@@ -149,7 +149,7 @@ assert re.search(rf'^Page size={PAGESIZE}$', turnip_detail, re.M)
  (contents / 'Info.plist').write_bytes(plistlib.dumps(dict(
      CFBundleIdentifier='org.blu-sharky.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal', CFBundlePackageType='BNDL',
      CFBundleVersion='1', CFBundleShortVersionString='1', NSPrincipalClass='NativeAdrenoMetalDevice',
 -    **({'LSMinimumSystemVersion': '27.0'} if MACOS else {'MinimumOSVersion': '27.0' if IOS27 else '17.0'})), fmt=plistlib.FMT_XML))
 +    **({'LSMinimumSystemVersion': '27.0'} if MACOS else {'MinimumOSVersion': '26.0' if args.target == 'ios26' else '27.0' if IOS27 else '17.0'})), fmt=plistlib.FMT_XML))
- subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.blu-sharky.NativeAdrenoMetal',
+ subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', PAGESIZE, '--identifier', 'org.blu-sharky.NativeAdrenoMetal',
                  bundle], check=True)
  subprocess.run(['codesign', '--verify', '--strict', bundle], check=True)
---- a/scripts/build-adreno-metal-bridge.py
-+++ b/scripts/build-adreno-metal-bridge.py
-@@ -17,7 +17,7 @@
- PIN = json.loads((ROOT / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']['commit']
- SOURCE = ROOT / '.cache/gpu-reference/metal2vulkan'
- parser = argparse.ArgumentParser(description=__doc__)
--parser.add_argument('--target', choices=['ios', 'ios27', 'macos27', 'host'], default='ios')
-+parser.add_argument('--target', choices=['ios', 'ios26', 'ios27', 'macos27', 'host'], default='ios')
- parser.add_argument('--manifest-only', action='store_true',
-                     help='write build/adreno-metal-bridge/Cargo.toml (patched source, fixtures) and stop before cargo, for `cargo fetch`')
- args = parser.parse_args()
-@@ -115,14 +115,14 @@
- if args.manifest_only:
-     print(manifest)
-     raise SystemExit(0)
--triple = {'ios': 'aarch64-apple-ios', 'ios27': 'arm64e-apple-ios', 'macos27': 'arm64e-apple-darwin', 'host': 'aarch64-apple-darwin'}[args.target]
--ARM64E = args.target in ('ios27', 'macos27')
-+triple = {'ios': 'aarch64-apple-ios', 'ios26': 'arm64e-apple-ios', 'ios27': 'arm64e-apple-ios', 'macos27': 'arm64e-apple-darwin', 'host': 'aarch64-apple-darwin'}[args.target]
-+ARM64E = args.target in ('ios26', 'ios27', 'macos27')
- # arm64e has no prebuilt std: it is built from rust-src (RUSTC_BOOTSTRAP for -Z); the iPadOS 27 processes that load the plugin are arm64e.
- cargo = ['cargo', '+1.98.0'] + (['-Z', 'build-std=std,panic_unwind'] if ARM64E else [])
- # The translator source the runtime is built from (its pin and recorded patches), which keys the shader cache: shader priming keeps what it
- # finished while this stays the same (PrimeShaders.h).
- runtime_id = hashlib.sha256((PIN + '\n' + states[-1]).encode()).hexdigest()[:32]
--env = dict(os.environ, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), NMB_SCANOUT_AIR=str(scanout_air), IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0', MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
-+env = dict(os.environ, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), NMB_SCANOUT_AIR=str(scanout_air), IPHONEOS_DEPLOYMENT_TARGET={'ios26': '26.0', 'ios27': '27.0'}.get(args.target, '17.0'), MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
- if ARM64E:
-     env['RUSTC_BOOTSTRAP'] = '1'
- target_dir = ROOT / 'build/m2v-target'
+diff --git a/scripts/build-boot-runtime.py b/scripts/build-boot-runtime.py
+index 159297b7..07812887 100644
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -138,7 +138,7 @@ def build_plugin(target, pagesize=None):
+     # Replay is a diagnostic capture from a host GPU simulation, not a runtime
+     # dependency. Do not require unrelated test fixtures in a release build.
+     script('build-adreno-metal-plugin.py', '--target', target, '--no-replay', '--reuse-bridge', '--pagesize', str(pagesize))
+-    return ROOT / 'build' / {'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}.get(target, 'adreno-metal-plugin')
++    return ROOT / 'build' / {'ios26': 'adreno-metal-plugin26', 'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}.get(target, 'adreno-metal-plugin')
+ 
+ 
+ def build_native_plugin(target='macos27', pagesize=None):
+diff --git a/scripts/build-turnip-darwin.py b/scripts/build-turnip-darwin.py
+index edbd2a2a..80e47a88 100644
 --- a/scripts/build-turnip-darwin.py
 +++ b/scripts/build-turnip-darwin.py
-@@ -17,12 +17,12 @@
+@@ -17,12 +17,12 @@ from mesa_patch_identity import validate_recorded_patches
  
  ROOT = Path(__file__).resolve().parents[1]
  parser = argparse.ArgumentParser(description=__doc__)
@@ -84,7 +105,7 @@
  LOGS = ROOT / '.cache'
  
  
-@@ -60,11 +60,11 @@
+@@ -60,11 +60,11 @@ options = ['-Dgallium-drivers=', '-Dvulkan-drivers=freedreno', '-Dfreedreno-kmds
             '-Dllvm=disabled', '-Dshared-glapi=disabled', '-Dxmlconfig=disabled', '-Dshader-cache=enabled',
             '-Dtools=', '-Dbuild-tests=false', '-Dvideo-codecs=', '-Dvulkan-layers=']
  setup = [ROOT / '.cache/mesa-venv/bin/meson', 'setup', OUT, SOURCE, '--wrap-mode=nodownload']
@@ -98,14 +119,3 @@
      flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong']
      cross = ROOT / ('build/mesa-tu-%s.cross' % args.target)
      cross.parent.mkdir(exist_ok=True)
---- a/scripts/build-boot-runtime.py
-+++ b/scripts/build-boot-runtime.py
-@@ -89,7 +89,7 @@
-     # Replay is a diagnostic capture from a host GPU simulation, not a runtime
-     # dependency. Do not require unrelated test fixtures in a release build.
-     script('build-adreno-metal-plugin.py', '--target', target, '--no-replay')
--    return ROOT / 'build' / {'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}.get(target, 'adreno-metal-plugin')
-+    return ROOT / 'build' / {'ios26': 'adreno-metal-plugin26', 'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}.get(target, 'adreno-metal-plugin')
- 
- 
- def build_boot_shims(work, base=None):

@@ -174,7 +174,13 @@ appsync = true
 appsync_tool = "scripts/build-zeus-appsync.py"
 # OS background services that never start (patches/unixnu/0095): Siri/Shortcuts indexing, generative models and power logging. They
 # keep a core busy for the whole session (BackgroundShortcutRunner, started by siriactionsd: ~95 %). Shortcuts and Siri need them.
+# fairplayd.H2 (as UniXNU-fuxi's always_disabled_jobs): it exits at once without Apple's hardware, launchd holds it back for 10 s each time and
+# keeps its Mach services, so a lookup succeeds and the caller waits for ever. locationd did, and with it ~30 programs (CommCenter, wifid, passd,
+# weatherd ...) and every app that asks for the location; Ather 14 froze at the first keyboard (spindump, gpum105). Without the job a lookup fails at once.
+# cameracaptured (as UniXNU-sheng): there is no camera, and since the GPU is ready before it (gpum105) it compiled shaders on a full core for 20 minutes.
+# prngseedd and watchdogd (sheng, fuxi: disable-watchdogd=1) exit at once and came back every 8 to 10 s.
 launchd_job_drop = [
+  "com.apple.fairplayd.H2", "com.apple.cameracaptured", "com.apple.prngseedd", "com.apple.watchdogd",
   "com.apple.lskdd", "com.apple.aonsensed", "com.apple.siriactionsd", "com.apple.toolkitd", "com.apple.siriinferenced",
   "com.apple.modelcatalogd", "com.apple.generativeexperiencesd", "com.apple.intelligenceflowd", "com.apple.PerfPowerServices",
   "com.apple.PerfPowerServicesExtended",

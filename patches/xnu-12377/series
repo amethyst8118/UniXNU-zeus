@@ -25,3 +25,12 @@ gpupool-device-pager-close.patch
 zeus-bind-enc.patch
 # What launchd died of.
 zeus-initproc-crash.patch
+# Signatures with 16 KiB pages on the 4 KiB kernel (UniXNU's macOS 27.3 profile): large images hashed on every core, or with cs-lazy=1 each
+# block at its first use. launchd's mapping of the 6 GB dyld shared cache took 24.6 s of every boot on one core.
+cshash-native4k-stats.patch
+cshash-native4k-parallel.patch
+cshash-native4k-lazy.patch
+cssha-digest-time.patch
+memwired-cs-lazy-page-chunks.patch
+cshash-signed-text-revalidation.patch
+cshash-compressed-text-revalidation.patch

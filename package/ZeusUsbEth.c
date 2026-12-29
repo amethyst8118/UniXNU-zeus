@@ -371,7 +371,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_txbatch, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 char PE_builtin_boot_args[] = "armcpu-psci-idle=3 edge-prime-cpu=7 sched_rt_avoid_cpu0=0 zeus-wifi-irq=1";
 
 /* One switch of a running phone, within its range: kern.zeus_* (root). */
-extern int marble_edge_prime_cpu, zeus_bind_enc_value, zeus_gpu_touch, zeus_wifi_irq, zeus_touch_irq;
+extern int marble_edge_prime_cpu, zeus_prime_default_ok, zeus_bind_enc_value, zeus_gpu_touch, zeus_wifi_irq, zeus_touch_irq;
 extern volatile uint32_t marble_prime_stats[4];
 
 static int
@@ -391,6 +391,8 @@ sysctl_zeus_switch SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern, OID_AUTO, zeus_prime_cpu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     &marble_edge_prime_cpu, 7, sysctl_zeus_switch, "I", "core drawing threads prefer (-1 none, 7 the X2)");
+SYSCTL_PROC(_kern, OID_AUTO, zeus_prime_default, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &zeus_prime_default_ok, 1, sysctl_zeus_switch, "I", "1: work of default priority may use the X2 too (UniXNU-marble); 0: only foreground, interactive and fixed-priority threads");
 SYSCTL_PROC(_kern, OID_AUTO, zeus_bind_enc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     &zeus_bind_enc_value, 7, sysctl_zeus_switch, "I", "core of backboardd's next Metal encoder thread (-1 not bound)");
 SYSCTL_PROC(_kern, OID_AUTO, zeus_gpu_touch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,

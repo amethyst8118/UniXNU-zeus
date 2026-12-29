@@ -43,7 +43,7 @@ prefer the idle X2, background threads leave it. zeus boots with edge-prime-cpu=
 + * marble_prime_stats[2]: idle Prime X2 rebalance pulls from running A710
 + * marble_prime_stats[3]: AST_QUANTUM/REBALANCE avoids off A710 to idle Prime X2
 + */
-+int marble_edge_prime_cpu = -1;
++int marble_edge_prime_cpu = -1; extern int zeus_prime_default_ok; int zeus_prime_default_ok = 0; /* zeus: kern.zeus_prime_default */
 +int marble_edge_ep_bg_keep = 1;
 +extern int sched_avoid_cpu0;
 +volatile uint32_t sheng_sched_low_power = 0;
@@ -78,7 +78,7 @@ prefer the idle X2, background threads leave it. zeus boots with edge-prime-cpu=
 +		return 2u;
 +	}
 +	if (thread->th_sched_bucket <= TH_BUCKET_SHARE_DF) {
-+		return 1u;
++		return zeus_prime_default_ok > 0 ? 1u : 0u; /* zeus: an app's database work held the X2 at 97 % with nothing drawn */
 +	}
 +	return 0u;
 +}

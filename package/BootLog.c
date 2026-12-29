@@ -2013,6 +2013,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                w[18], w[19], w[20], w[25], w[26], w[30], w[28], w[29]);
       at = put(out, at, cap, row, sizeof row);
     }
+    if ((int)w[0] >= 30 || (int)w[0] == -30) {   // ZeusWifiStack.cpp: 30 + the driver's stage (4: the radio is registered)
+      snprintf(row, sizeof row, "#wifidrv stage %d, %u networks in the last scan", (int)w[0] == -30 ? -1 : (int)w[0] - 30, w[33]);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // panel-hz (DisplayTimingProbe.cpp): what the panel runs at, and whether it holds; kept without the display log group.
   if (&native_zeus_panel && native_zeus_panel[0]) {

@@ -8,7 +8,8 @@
 //   zeus-wifi=3  also BAR0 and a look at the chip's MHI registers. The chip gets no firmware and no access to our memory. (works: gpum97)
 //   zeus-wifi=4  its M2: the chip reset, its two SMMU streams, the PCIe NoC vote, the firmware through BHI and BHIe (MhiBoot.c), mission mode.
 //                Firmware: the phone's own amss20.bin (modem_a /image; chip major version 2), installed by the GPU add-on in
-//                /private/var/ngpu/firmware/qca6490 (ZeusWifiFirmware.c). amss.bin is the first chip version's and is never offered.
+//                /private/var/ngpu/firmware/qca6490 (ZeusWifiFirmware.c). amss.bin is the first chip version's and is never offered. (works: gpum98)
+//   zeus-wifi=5  after BAR0, the driver instead of step 4 (ZeusWifiStack.cpp): it boots the chip itself and scans.
 // zeus-wifi-delay=<s> after the late probe, default 120: the home screen is up by then, so a stop is not mistaken for a boot problem.
 //
 // Supplies: the Tab S8 stopped when WLAN_EN rose with only smpe2 asked for, and ran on with all six (its v70, v77, v175a). They are asked for at
@@ -43,6 +44,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" int pmap_valid_address(uint64_t physical);   // osfmk/arm/pmap.h: the kernel manages this page
 extern "C" int zeus_wifi_firmware_read(const char *name, uint8_t **data, size_t *size);   // ZeusWifiFirmware.c
+extern "C" void zeus_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes);
 
 #define LOG(fmt, ...) printf("zeus-wifi: " fmt "\n", ##__VA_ARGS__)
 
@@ -844,7 +846,11 @@ void wifiThread(void *, wait_result_t) {
   LOG("start (zeus-wifi=%u, Gen%u target, %u link attempts)", gMode, gGen, gRetry);
   look();
   stage(kLooked);
-  if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) firmwareBoot();
+  if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) {
+    if (gMode == 4) firmwareBoot();
+    else if ((chipRead(chip::kTcsrSocHwVersion) >> 8 & 0xf) != 2) LOG("stop: amss20.bin is for major version 2");
+    else if (lowOpen() && dmaPath()) zeus_wifi_stack_run(bar, gBarBytes, cfg, gLow, kLowPa, kLowBytes);   // returns only on an error
+  }
   LOG("done at step %d", int(zeus_wifi_stats[0]));
   thread_terminate(current_thread());
 }

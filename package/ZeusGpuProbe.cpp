@@ -646,7 +646,10 @@ int64_t scmCall(const char *what, uint64_t function, uint64_t info, uint64_t a0,
   uint64_t session = 0;
   printf("ZEUS GPU: SCM %s\n", what);
   IOSleep(gPauseMs);
-  for (unsigned i = 0; i < 100; ++i) {
+  // The secure side answers 1 whenever an interrupt is waiting, and an unfinished call must be resumed (Linux does so without end). 100 tries
+  // back to back were once not enough (gpum104, first boot: no GPU, stuck at the logo), so give the interrupts time and go on for about 5 s.
+  for (unsigned i = 0; i < 5000; ++i) {
+    if (i >= 50) IOSleep(1); else if (i) IODelay(20);
     register uint64_t x0 __asm__("x0") = i ? 1 : function;   // 1: resume an interrupted call
     register uint64_t x1 __asm__("x1") = info;
     register uint64_t x2 __asm__("x2") = a0;
@@ -660,8 +663,10 @@ int64_t scmCall(const char *what, uint64_t function, uint64_t info, uint64_t a0,
     session = x6;
     if (x0 != 1) {
       *answer = x1;
-      printf("ZEUS GPU: SCM %s -> %lld, answer 0x%llx\n", what, static_cast<long long>(static_cast<int32_t>(x0)), x1);
-      return static_cast<int32_t>(x0);
+      const int32_t result = static_cast<int32_t>(x0);   // x0 and x1 are lost in the call below
+      const uint64_t value = *answer;
+      printf("ZEUS GPU: SCM %s -> %d, answer 0x%llx, resumed %u times\n", what, result, value, i);
+      return result;
     }
   }
   printf("ZEUS GPU: SCM %s stays interrupted\n", what);

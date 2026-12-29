@@ -52,6 +52,9 @@ unsigned gLevel;
 unsigned gAutorefresh;
 }  // namespace
 extern "C" {volatile uint32_t native_dpu_autorefresh[5];}
+// The '#panel' row (BootLog.c): the rate the panel runs at, the way that set it, the error, 60 Hz restored, frames and tear signals a second
+// after the switch (x1000); then the later checks: how many, the last and the lowest frames a second (x1000).
+extern "C" {volatile uint32_t native_zeus_panel[9];}
 extern "C" unsigned native_legacy_refresh_hz(void);
 namespace {
 
@@ -106,16 +109,6 @@ void logTrace(const char *name, const zeus_panel::Trace &t) {
         at += snprintf(line + at, sizeof line - at, " %u:%u%u", t.at[i] >> 2, t.at[i] >> 1 & 1, t.at[i] & 1);
     if (t.count) IOLog("zeus-panel: trace %s:%s\n", name, line);
 }
-// The display clock's source and divider (SM8450 DISPCC, MDP root at 0x80d8), read only: log it with the panel's result.
-void logDisplayClock() {
-    IODeviceMemory *memory = IODeviceMemory::withRange(0xaf08000, 0x1000);
-    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (memory) memory->release();
-    if (!map) return;
-    volatile uint32_t *c = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
-    IOLog("zeus-panel: dispcc mdp branch %#x root %#x %#x %#x %#x %#x\n", c[0x00c / 4], c[0x0d8 / 4], c[0x0dc / 4], c[0x0e0 / 4], c[0x0e4 / 4], c[0x0e8 / 4]);
-    map->release();
-}
 unsigned setUpPanel() {
     unsigned hz = 60, wanted = 0;
     IODeviceMemory *mdpMemory = IODeviceMemory::withRange(kMdp, kMdpBytes), *dsiMemory = IODeviceMemory::withRange(0xae94000, 0x400),
@@ -142,20 +135,19 @@ unsigned setUpPanel() {
             const uint64_t began = nowNs(nullptr);
             hz = zeus_panel::Switch(io, gPanel).run(wanted);
             const zeus_panel::Result &p = gPanel;
-            IOLog("zeus-panel: asked %u Hz, runs at %u Hz (way %u, window %u, error %u, restored %u, %llu ms); mHz: frames %u -> %u, tear pin %u -> %u\n",
-                  wanted, hz, p.way, p.window, p.error, p.restored, (unsigned long long)((nowNs(nullptr) - began) / 1000000), p.frameBefore, p.frameAfter,
+            IOLog("zeus-panel: asked %u Hz, runs at %u Hz (way %u, error %u, restored %u, %llu ms); mHz: frames %u -> %u, tear pin %u -> %u\n",
+                  wanted, hz, p.way, p.error, p.restored, (unsigned long long)((nowNs(nullptr) - began) / 1000000), p.frameBefore, p.frameAfter,
                   p.tearBefore, p.tearAfter);
             for (unsigned n = 0; n < zeus_panel::kWays; ++n)
                 if (const zeus_panel::Way &w = p.ways[n]; w.sent || w.error)
-                    IOLog("zeus-panel: way %u: sent %u error %u; mHz: tear pin %u, frames by start window 4/32/128/512/1024 lines: %u %u %u %u %u\n",
-                          n + 1, w.sent, w.error, w.tearMilliHz, w.frameMilliHz[0], w.frameMilliHz[1], w.frameMilliHz[2], w.frameMilliHz[3],
-                          w.frameMilliHz[4]);
+                    IOLog("zeus-panel: way %u: sent %u error %u; mHz: tear pin %u, frames on the link %u\n", n + 1, w.sent, w.error, w.tearMilliHz, w.frameMilliHz);
             logTrace("60 Hz", p.slow);
-            logTrace("120 Hz, first window", p.fast);
-            logTrace("final", p.final);
+            logTrace("after the switch", p.fast);
+            IOLog("zeus-panel: the interface's frame counter says %u -> %u mHz\n", p.counterBefore, p.counterAfter);
             IOLog("zeus-panel: link busy %u us a frame, tear pulse %u us, refresh %#x; dsi status %#x interrupt %#x ack %#x dma %#x trigger %#x\n",
                   p.busyUs, p.pulseUs, p.autorefresh, p.dsiStatus, p.dsiInterrupt, p.dsiAck, p.dsiDma, p.dsiTrigger);
-            logDisplayClock();
+            native_zeus_panel[0] = hz; native_zeus_panel[1] = p.way; native_zeus_panel[2] = p.error; native_zeus_panel[3] = p.restored;
+            native_zeus_panel[4] = p.frameAfter; native_zeus_panel[5] = p.tearAfter;
             const uint32_t *t = p.tear;
             IOLog("zeus-panel: tear 280: %x %x %x %x | 290: %x %x %x %x | 2a0: %x %x %x %x | 2b0: %x %x %x\n", t[0], t[1], t[2], t[3], t[4], t[5],
                   t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14]);
@@ -204,15 +196,28 @@ void dpuThread(void *, wait_result_t) {
             native_dpu_autorefresh[4] = m[(kIntf[0] + kFrameCount) / 4] - f0;
             IOLog("zeus-dpu: autorefresh i1 %#x -> %#x, i2 %#x -> %#x, interface 1 sent %u frames in 1 s\n", native_dpu_autorefresh[0],
                   native_dpu_autorefresh[1], native_dpu_autorefresh[2], native_dpu_autorefresh[3], native_dpu_autorefresh[4]);
-            // Does the rate hold once iOS draws? One line a minute for ten minutes.
-            for (unsigned i = 0; i < 10 && gPanelHz == 120; ++i) {
+            // Does the rate hold once iOS draws? Frames on the link in 100 ms, once a minute for half an hour.
+            IODeviceMemory *link = gPanelHz == 120 ? IODeviceMemory::withRange(0xae94000, 0x400) : nullptr;
+            IOMemoryMap *lmap = link ? link->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+            OSSafeReleaseNULL(link);
+            for (unsigned i = 0; lmap && i < 30; ++i) {
                 IOSleep(60000);
-                const uint32_t c0 = m[(kIntf[0] + kFrameCount) / 4];
-                const uint64_t t0 = nowNs(nullptr);
-                IOSleep(2000);
-                const uint64_t ns = nowNs(nullptr) - t0;
-                IOLog("zeus-panel: later %u: %u frames in %llu us\n", i + 1, m[(kIntf[0] + kFrameCount) / 4] - c0, (unsigned long long)(ns / 1000));
+                volatile uint32_t *status = reinterpret_cast<volatile uint32_t *>(lmap->getVirtualAddress()) + zeus_panel::kDsiStatus / 4;
+                uint64_t first = 0, last = 0;
+                unsigned edges = 0;
+                bool previous = true;
+                for (const uint64_t limit = nowNs(nullptr) + 100000000ull; nowNs(nullptr) < limit; IODelay(5)) {
+                    const bool busy = *status & zeus_panel::kMdpBusy;
+                    if (busy && !previous) {last = nowNs(nullptr); if (!edges++) first = last;}
+                    previous = busy;
+                }
+                const uint32_t rate = edges < 3 ? 0 : uint32_t(uint64_t(edges - 1) * 1000000000000ull / (last - first));
+                native_zeus_panel[7] = rate;
+                if (!i || rate < native_zeus_panel[8]) native_zeus_panel[8] = rate;
+                native_zeus_panel[6] = i + 1;
+                IOLog("zeus-panel: later %u: %u.%03u frames/s on the link\n", i + 1, rate / 1000, rate % 1000);
             }
+            OSSafeReleaseNULL(lmap);
             emap->release();
         }
         if (!gLevel) return;

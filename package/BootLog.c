@@ -240,6 +240,7 @@ extern volatile unsigned native_lookup_count __attribute__((weak_import));
 extern volatile uint32_t native_dpu_pipes[54] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_more[40] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_autorefresh[5] __attribute__((weak_import));
+extern volatile uint32_t native_zeus_panel[9] __attribute__((weak_import));   // DisplayTimingProbe.cpp, panel-hz
 extern volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -1998,6 +1999,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                m[31], m[32], (int)m[33], m[34], m[35], m[36]);
       at = put(out, at, cap, row, sizeof row);
     }
+  }
+  // panel-hz (DisplayTimingProbe.cpp): what the panel runs at, and whether it holds; kept without the display log group.
+  if (&native_zeus_panel && native_zeus_panel[0]) {
+    char row[160];
+    const volatile uint32_t *z = native_zeus_panel;
+    snprintf(row, sizeof row, "#panel %u Hz way %u error %u restored %u | mHz after the switch: frames %u tear %u | later %u: last %u lowest %u",
+             z[0], z[1], z[2], z[3], z[4], z[5], z[6], z[7], z[8]);
+    at = put(out, at, cap, row, sizeof row);
   }
   // dpu-autorefresh (DisplayTimingProbe.cpp): the interfaces' autorefresh words before -> after, and frames sent in one second after.
   if (log_display_on && &native_dpu_autorefresh && (native_dpu_autorefresh[0] | native_dpu_autorefresh[2])) {

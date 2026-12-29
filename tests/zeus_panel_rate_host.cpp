@@ -11,16 +11,16 @@ struct Sim {
     std::map<uint32_t, uint32_t> dsi, intf; std::vector<uint32_t> fifo; unsigned sends = 0, dsiWrites = 0, intfWrites = 0, bad = 0;
     // What this panel needs: 0 the short way, 1 the whole sequence, 2 low-power signalling, 9 nothing works.
     unsigned needs = 0; bool stuck = false, ack = false, dead = false, unlocked = false, noPin = false;
-    uint32_t lateLines = 0;                                                  // the frame is ready this many lines after the tear signal
+    bool half = false, badCounter = false;                                   // frames on every second tear signal; the counter reads half at 120 Hz (gpum95)
     uint8_t staged = 0xff; unsigned seen = 0;
     Sim() {
         dsi[kDsiVersionReg] = kDsiVersion26; dsi[kDsiControl] = 0x1f5; dsi[kDsiDmaControl] = 0x14000000; dsi[kDsiTrigger] = 0x80000004;
         dsi[kDsiInterrupt] = 0x02000502; dsi[kDsiDmaLength] = 0x24; dsi[kDsiPattern] = 0;
-        intf[kTearCount0] = 0x180064; intf[kAutorefresh] = 0x80000001; intf[kTearStart] = 3200; intf[kTearWrCount] = 3205; intf[kTearThreshold] = 0x40004;
+        intf[kTearCount0] = 0x180064; intf[kAutorefresh] = 0x80000001; intf[0x29c] = 0x40004;
     }
     bool on() {return intf[kAutorefresh] >> 31;}
     uint64_t panel() const {return 1000000000ull / panelHz;}
-    uint64_t period() {return panel() * (panelHz == 120 && lateLines > (intf[kTearThreshold] & 0xffff) ? 2 : 1);}
+    uint64_t period() {return panel() * (panelHz == 120 && half ? 2 : 1);}
     uint32_t frames() {return dead ? 7 : base + (on() ? uint32_t((ns - epoch) / period()) : 0);}
     bool busy() {return !dead && on() && (ns - epoch) % period() < busyUs * 1000ull;}
     void fold() {base = frames(); epoch = ns;}
@@ -58,7 +58,7 @@ static Io io(Sim &s) {
             if (r == kDsiFifoReset) {if (v) s.fifo.clear(); return;}
             if (r == kDsiDmaTrigger) {s.trigger(); return;}
             s.dsi[r] = v;},
-        [](void *c, uint32_t r) -> uint32_t {Sim &s = *S(c); s.ns += 200; if (r == kFrameCount) return s.frames();
+        [](void *c, uint32_t r) -> uint32_t {Sim &s = *S(c); s.ns += 200; if (r == kFrameCount) return s.badCounter && s.panelHz == 120 ? s.frames() / 2 : s.frames();
             if (r == kTearLine) return s.busy() ? uint32_t((s.ns - s.epoch) % s.period() * kHeight / (s.busyUs * 1000ull)) + 1 : kHeight + 5; return s.intf[r];},
         [](void *c, uint32_t r, uint32_t v) {Sim &s = *S(c); ++s.intfWrites; s.fold(); s.intf[r] = v;},
         [](void *c) -> bool {Sim &s = *S(c); s.ns += 200; return !s.noPin && s.ns % s.panel() < 150000;},
@@ -75,7 +75,7 @@ template <class F, class G> static void test(const char *name, F prepare, G chec
     CHECK(s.intf[kAutorefresh] == intf.at(kAutorefresh));
     if (!s.stuck) for (uint32_t at : {kDsiControl, kDsiDmaControl, kDsiDmaLength, kDsiTrigger, kDsiPattern}) CHECK(s.dsi[at] == dsi.at(at));
     if (r.hz == 60) for (auto &x : intf) CHECK(s.intf[x.first] == x.second);  // everything put back
-    else if (r.way) CHECK(s.intf[kTearCount0] == 0x180032 && s.intf[kTearThreshold] == (0x40000 | r.window) && s.intf[kTearWrCount] == 3200 + r.window + 1);
+    else if (r.way) CHECK(s.intf[kTearCount0] == 0x180032 && s.intf[0x29c] == 0x40004);
     check(s, r, name);
 }
 #define CASE [](Sim &s, Result &r, const char *name)
@@ -87,10 +87,8 @@ int main() {
     test("panel never", [](Sim &s) {s.needs = 9;}, CASE {CHECK(r.error == kPanelStayed && r.restored);});
     test("no pin, whole", [](Sim &s) {s.needs = 1; s.noPin = true;}, CASE {CHECK(!r.error && r.way == 2);});
     test("no pin, never", [](Sim &s) {s.needs = 9; s.noPin = true;}, CASE {CHECK(r.error == kPanelStayed && r.restored);});
-    test("late 50 lines", [](Sim &s) {s.lateLines = 50;}, CASE {CHECK(!r.error && r.way == 1 && r.window == 128 && s.sends == 4 && r.fast.count > 6 && r.final.count > 6);});
-    test("late 900 lines", [](Sim &s) {s.lateLines = 900;}, CASE {CHECK(!r.error && r.window == 1024);});
-    test("always late", [](Sim &s) {s.lateLines = 5000;}, CASE {CHECK(r.error == kFramesStayed && r.restored && Switch::near(r.ways[0].tearMilliHz, 120) && Switch::near(r.ways[0].frameMilliHz[4], 60));});
-    test("odd window", [](Sim &s) {s.intf[kTearThreshold] = 0x40010;}, [&](Sim &s, Result &r, const char *name) {CHECK(r.error == kTearCount); untouched(s, name);});
+    test("counter reads half", [](Sim &s) {s.badCounter = true;}, CASE {CHECK(!r.error && r.way == 1 && r.fast.count > 6 && Switch::near(r.counterAfter, 60));});
+    test("half the frames", [](Sim &s) {s.half = true;}, CASE {CHECK(r.error == kFramesStayed && r.restored && Switch::near(r.ways[0].tearMilliHz, 120) && Switch::near(r.ways[0].frameMilliHz, 60));});
     test("already 120", [](Sim &s) {s.panelHz = 120;}, CASE {CHECK(!r.error && r.way == 0 && !s.dsiWrites && !s.intfWrites);});
     test("link errors", [](Sim &s) {s.ack = true;}, CASE {CHECK(!r.error && r.ways[0].error == kSendError && !(s.dsi[kDsiInterrupt] & kErrorPending));});
     test("engine stuck", [](Sim &s) {s.stuck = true;}, CASE {CHECK(r.error == kSendTimeout && s.sends == 1);});

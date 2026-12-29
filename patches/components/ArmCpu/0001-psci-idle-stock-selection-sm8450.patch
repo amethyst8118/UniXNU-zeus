@@ -172,7 +172,7 @@ index 943bcbf..586aea1 100644
    }
    if (!gStats) { return 0; }
 diff --git a/ArmCpuPsciIdle.h b/ArmCpuPsciIdle.h
-index 9690a37..1383c9c 100644
+index 9690a37..4e3096a 100644
 --- a/ArmCpuPsciIdle.h
 +++ b/ArmCpuPsciIdle.h
 @@ -16,12 +16,14 @@
@@ -271,8 +271,8 @@ index 9690a37..1383c9c 100644
 +        mean /= used;
 +        for (uint32_t i = 0u; i < ARMCPU_LPM_SAMPLES; ++i) {
 +            if (samples[i] > limit) continue;
-+            const int64_t d = (int64_t)samples[i] - (int64_t)mean;
-+            spread += (uint64_t)(d * d);
++            const uint64_t d = samples[i] > mean ? samples[i] - mean : mean - samples[i];   // unsigned: the kernel has no signed overflow handler
++            spread += d * d;
 +        }
 +        const uint32_t dev = armcpu_lpm_sqrt(spread / used);
 +        if ((mean > (uint64_t)dev * 6u && used >= ARMCPU_LPM_SAMPLES - 1u) || dev <= ARMCPU_LPM_REF_STDDEV_US) {

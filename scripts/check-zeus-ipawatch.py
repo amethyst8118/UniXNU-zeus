@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix='zeus-ipawatch-') as name:
     os.symlink(work / 'groups/ONE/File Provider Storage/Downloads/other.ipa', downloads / 'install-link.ipa')
     growing = downloads / 'install-growing.ipa'
     growing.write_bytes(zipped)
-    process = subprocess.Popen([tool, work / 'groups', installer, '6', '1'], stderr=subprocess.PIPE, text=True)
+    process = subprocess.Popen([tool, work / 'groups', installer, '9', '1'], stderr=subprocess.PIPE, text=True)
     import time
     end = time.time() + 3.5
     while time.time() < end:                      # still downloading: never taken while it grows
@@ -32,10 +32,16 @@ with tempfile.TemporaryDirectory(prefix='zeus-ipawatch-') as name:
             stream.write(bytes(512))
         time.sleep(0.2)
         assert growing.exists(), 'took an unfinished file'
+    # Later: a new group with a file, and a new file in a folder that had been quiet.
+    late = work / 'late/File Provider Storage'
+    late.mkdir(parents=True)
+    (late / 'install-late.ipa').write_bytes(zipped)
+    os.rename(work / 'late', work / 'groups/THREE')
+    (work / 'groups/ONE/File Provider Storage/install-second.ipa').write_bytes(zipped)
     log = process.communicate(timeout=30)[1]
     assert process.returncode == 0, log
     calls = sorted(Path(line).name for line in (work / 'calls').read_text().splitlines())
-    assert calls == ['install-bad app.ipa', 'install-good.ipa', 'install-growing.ipa'], calls
+    assert calls == ['install-bad app.ipa', 'install-good.ipa', 'install-growing.ipa', 'install-late.ipa', 'install-second.ipa'], calls
     left = sorted(p.name for p in downloads.iterdir())
     assert left == ['install-bad app.ipa.failed', 'install-bad app.ipa.failed.txt', 'install-good.ipa.installed', 'install-growing.ipa.installed',
                     'install-link.ipa', 'install-page.ipa.failed', 'install-page.ipa.failed.txt', 'install-tiny.ipa', 'install-x.zip', 'other.ipa'], left

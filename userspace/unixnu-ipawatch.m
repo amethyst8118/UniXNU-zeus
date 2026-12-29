@@ -17,15 +17,38 @@ static void say(NSString *text) {
   int console = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
   if (console >= 0) { dprintf(console, "zeus-ipa: %s\n", text.UTF8String); close(console); }
 }
-static NSArray<NSString *> *candidates(NSString *groups) {
-  NSFileManager *files = NSFileManager.defaultManager; NSMutableArray *found = [NSMutableArray array];
-  for (NSString *group in [files contentsOfDirectoryAtPath:groups error:NULL])
+// When a folder last changed (a file added, removed or renamed in it); nil if there is no such folder.
+static NSString *changed(NSString *folder) {
+  struct stat info;
+  if (stat(folder.fileSystemRepresentation, &info) || !S_ISDIR(info.st_mode)) return nil;
+  return [NSString stringWithFormat:@"%ld.%ld", info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec];
+}
+// The Files folders of all app groups. Looking through every group takes a while, so only when a group came or went, and every 12th look.
+static NSArray<NSString *> *folders(NSString *groups, long round) {
+  static NSArray *known; static NSString *stamp;
+  NSString *now = changed(groups);
+  if (known && round % 12 && [now isEqual:stamp]) return known;
+  NSMutableArray *found = [NSMutableArray array];
+  for (NSString *group in [NSFileManager.defaultManager contentsOfDirectoryAtPath:groups error:NULL])
     for (NSString *folder in @[@"File Provider Storage/Downloads", @"File Provider Storage"]) {
       NSString *directory = [[groups stringByAppendingPathComponent:group] stringByAppendingPathComponent:folder];
-      for (NSString *name in [files contentsOfDirectoryAtPath:directory error:NULL])
-        if ([name hasPrefix:@"install-"] && [name.pathExtension.lowercaseString isEqual:@"ipa"])
-          [found addObject:[directory stringByAppendingPathComponent:name]];
+      if (changed(directory)) [found addObject:directory];
     }
+  stamp = now; known = found; return known;
+}
+// A folder is read again when it changed, or while it holds a file that is still to be installed (that one may be growing).
+static NSArray<NSString *> *candidates(NSString *groups, long round) {
+  static NSMutableDictionary<NSString *, NSString *> *quiet; NSMutableArray *found = [NSMutableArray array];
+  if (!quiet) quiet = [NSMutableDictionary dictionary];
+  for (NSString *directory in folders(groups, round)) {
+    NSString *stamp = changed(directory);
+    if (!stamp || [quiet[directory] isEqual:stamp]) continue;
+    NSUInteger before = found.count;
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:NULL])
+      if ([name hasPrefix:@"install-"] && [name.pathExtension.lowercaseString isEqual:@"ipa"])
+        [found addObject:[directory stringByAppendingPathComponent:name]];
+    quiet[directory] = found.count == before ? stamp : nil;
+  }
   return found;
 }
 // Regular files only: a link in a shared folder must not point the installer at anything else.
@@ -61,7 +84,7 @@ int main(int argc, char **argv) {
   say(@"waiting for install-*.ipa in Downloads");
   for (long round = 0; rounds < 0 || round < rounds; round++, sleep(seconds)) @autoreleasepool {
     NSMutableDictionary *now = [NSMutableDictionary dictionary];
-    for (NSString *path in candidates(groups)) {
+    for (NSString *path in candidates(groups, round)) {
       NSString *current = stamp(path);
       if (!current) continue;
       now[path] = current;

@@ -141,6 +141,10 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
 #    model instead; dasd has a heuristic one. fuxi's fix is the same but at another place in 24A446.
 text_fixups = [
   "dasd,ba66c,fd031daa819b0294f30300aa4b9b0294,829b0294f30300aa4c9b0294f30600b4",
+  # dasd -[_DASClientMetricsRecorder checkAndAddMetadataForTask:]: always take its own exit for "already recorded". For each task that is
+  # submitted it reads the PowerLog database for a usage report (PerfPowerServices, which writes it, is left out below): most of a core
+  # for 80 s at every start (spindumps of gpum106). Nothing that decides about tasks uses the result.
+  "dasd,20fd0,936100b5a80e00b0,0c030014a80e00b0",
   # UniXNU-fuxi's dictation fixups at 23F84's addresses. Without speech assets the language check rewrites the dictation preference,
   # whose notification runs the check again: Spotlight stays at 100 % of a core after the first search.
   # UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:] (never rewrite the preference)
@@ -153,6 +157,11 @@ text_fixups = [
   # "Larger Text" zoom, with the Dynamic Island). At @2x no table row matches fb-size=750x1624 and the guess is an iPhone with a notch,
   # which leaves UIKit without a status bar (red bar). Only right together with fb-size=750x1624 offline-legacy-unit-scale=2.
   "dyld_shared_cache_arm64e.21,1bbf960,7f2303d5ff4304d1,80038052c0035fd6",
+  # ControlCenterUI -[CCUIOverlayStatusBarPresentationProvider _setUpStretchSources] (23F84 +0xa36244d8) and the same method of
+  # CCUIOverlaySlideUpPresentationProvider (+0xa362970c): leave as with Reduce Motion. The stretch of the modules while the panel is
+  # dragged restarts about eight view animations per frame, half of Control Center's main-thread work on this phone.
+  "dyld_shared_cache_arm64e.42,49bc4d8,1e00939460120037,2000805260120037",
+  "dyld_shared_cache_arm64e.42,49c170c,91eb9294400b0037,20008052400b0037",
 ]
 
 [payload.runtime]
@@ -183,8 +192,10 @@ appsync_tool = "scripts/build-zeus-appsync.py"
 # weatherd ...) and every app that asks for the location; Ather 14 froze at the first keyboard (spindump, gpum105). Without the job a lookup fails at once.
 # cameracaptured (as UniXNU-sheng): there is no camera, and since the GPU is ready before it (gpum105) it compiled shaders on a full core for 20 minutes.
 # prngseedd and watchdogd (sheng, fuxi: disable-watchdogd=1) exit at once and came back every 8 to 10 s.
+# nanotimekitcompaniond (as UniXNU-marble): watch faces for a paired Apple Watch; it leaves at once and came back every 10 s for the whole session.
 launchd_job_drop = [
   "com.apple.fairplayd.H2", "com.apple.cameracaptured", "com.apple.prngseedd", "com.apple.watchdogd",
+  "com.apple.nanotimekitcompaniond",
   "com.apple.lskdd", "com.apple.aonsensed", "com.apple.siriactionsd", "com.apple.toolkitd", "com.apple.siriinferenced",
   "com.apple.modelcatalogd", "com.apple.generativeexperiencesd", "com.apple.intelligenceflowd", "com.apple.PerfPowerServices",
   "com.apple.PerfPowerServicesExtended",

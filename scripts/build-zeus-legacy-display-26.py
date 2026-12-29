@@ -408,6 +408,8 @@ compile_cpp(ROOT / 'kits/sheng/ZeusTouchProbe.cpp', OUT / 'ZeusTouchProbe.o')
 # zeus power/volume buttons: sheng_buttons_probe (sheng-buttons=1) polls the PMK8350 PON and PM8350 GPIO 6 over SPMI and owns
 # native_buttons_set_sink, NativeHidInput's report-2 sink.
 compile_cpp(ROOT / 'kits/sheng/ZeusButtonProbe.cpp', OUT / 'ZeusButtonProbe.o')
+# zeus Wi-Fi power and PCIe link (Tab S8 port): sheng_wifi_probe, staged by zeus-wifi=<n>, default off.
+compile_cpp(ROOT / 'kits/sheng/ZeusWifiProbe.cpp', OUT / 'ZeusWifiProbe.o')
 # GPU memory pool outside the kernel's window (sheng GpuMemoryPool, zeus allow-list): sheng_gpu_pool_probe.
 compile_cpp(ROOT / 'kits/sheng/GpuMemoryPool.cpp', OUT / 'GpuMemoryPool.o')
 # zeus GPU power probe (sheng GpuPowerProbe, SM8450 facts): sheng_gpu_power_probe, staged by gpu-power=<n>, default off.
@@ -456,7 +458,6 @@ stubs.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 extern "C" {
-void sheng_wifi_probe(void) {}
 void sheng_bluetooth_probe(void) {}
 void sheng_adsp_probe(void) {}
 void sheng_battery_probe(void) {}
@@ -602,7 +603,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'LegacyDisplaySupport27.o', gop_late, OUT / 'ZeusDisplayStubs.o', OUT / 'KeyStoreProbe.o', keyevents_late,
      OUT / 'CpuFreqProbe.o', OUT / 'DisplayTimingProbe.o', OUT / 'ZeusUsbEth.o', OUT / 'ZeusTouchProbe.o',
      OUT / 'ZeusButtonProbe.o', hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
-     OUT / 'GpuMemoryPool.o', OUT / 'ZeusGpuProbe.o', OUT / 'ZeusGpuFirmware.o'])
+     OUT / 'GpuMemoryPool.o', OUT / 'ZeusWifiProbe.o', OUT / 'ZeusGpuProbe.o', OUT / 'ZeusGpuFirmware.o'])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, ABI_PATH, keystore_source]

@@ -200,23 +200,32 @@ void dpuThread(void *, wait_result_t) {
             IODeviceMemory *link = gPanelHz == 120 ? IODeviceMemory::withRange(0xae94000, 0x400) : nullptr;
             IOMemoryMap *lmap = link ? link->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
             OSSafeReleaseNULL(link);
+            IODeviceMemory *tear = lmap ? IODeviceMemory::withRange(kTearGpio, 0x1000) : nullptr;
+            IOMemoryMap *tmap = tear ? tear->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+            OSSafeReleaseNULL(tear);
+            volatile uint32_t *tearIo = tmap ? reinterpret_cast<volatile uint32_t *>(tmap->getVirtualAddress()) : nullptr;
             for (unsigned i = 0; lmap && i < 30; ++i) {
                 IOSleep(60000);
                 volatile uint32_t *status = reinterpret_cast<volatile uint32_t *>(lmap->getVirtualAddress()) + zeus_panel::kDsiStatus / 4;
                 uint64_t first = 0, last = 0;
-                unsigned edges = 0;
-                bool previous = true;
+                unsigned edges = 0, pulses = 0;   // pulses: is it the panel that slowed down, or the controller (gpum96: 60.6 at minute 5)?
+                bool previous = true, tearBefore = true;
                 for (const uint64_t limit = nowNs(nullptr) + 100000000ull; nowNs(nullptr) < limit; IODelay(5)) {
                     const bool busy = *status & zeus_panel::kMdpBusy;
                     if (busy && !previous) {last = nowNs(nullptr); if (!edges++) first = last;}
                     previous = busy;
+                    const bool high = tearIo && (tearIo[1] & 1);
+                    if (high && !tearBefore) ++pulses;
+                    tearBefore = high;
                 }
                 const uint32_t rate = edges < 3 ? 0 : uint32_t(uint64_t(edges - 1) * 1000000000000ull / (last - first));
                 native_zeus_panel[7] = rate;
                 if (!i || rate < native_zeus_panel[8]) native_zeus_panel[8] = rate;
                 native_zeus_panel[6] = i + 1;
-                IOLog("zeus-panel: later %u: %u.%03u frames/s on the link\n", i + 1, rate / 1000, rate % 1000);
+                IOLog("zeus-panel: later %u: %u.%03u frames/s on the link, %u frames and %u panel signals in 100 ms, refresh %#x\n", i + 1, rate / 1000, rate % 1000,
+                      edges, pulses, m[(kIntf[0] + zeus_panel::kAutorefresh) / 4]);
             }
+            OSSafeReleaseNULL(tmap);
             OSSafeReleaseNULL(lmap);
             emap->release();
         }

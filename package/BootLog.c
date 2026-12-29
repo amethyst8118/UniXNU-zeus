@@ -240,6 +240,7 @@ extern volatile unsigned native_lookup_count __attribute__((weak_import));
 extern volatile uint32_t native_dpu_pipes[54] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_more[40] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_autorefresh[5] __attribute__((weak_import));
+extern volatile uint32_t zeus_wifi_stats[40] __attribute__((weak_import));   // ZeusWifiProbe.cpp, zeus-wifi
 extern volatile uint32_t native_zeus_panel[9] __attribute__((weak_import));   // DisplayTimingProbe.cpp, panel-hz
 extern volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import));
@@ -1999,6 +2000,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                m[31], m[32], (int)m[33], m[34], m[35], m[36]);
       at = put(out, at, cap, row, sizeof row);
     }
+  }
+  // zeus-wifi (ZeusWifiProbe.cpp): how far the chip's power and link came.
+  if (&zeus_wifi_stats && zeus_wifi_stats[0]) {
+    char row[220];
+    const volatile uint32_t *w = zeus_wifi_stats;
+    snprintf(row, sizeof row, "#wifi step %d mark %u | look gdsc %x off %x pins %x | supplies %x | link %u ms %x/%x st %x | id %x | bar %x+%x mhi %x st %x ee %u",
+             (int)w[0], w[35], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14]);
+    at = put(out, at, cap, row, sizeof row);
   }
   // panel-hz (DisplayTimingProbe.cpp): what the panel runs at, and whether it holds; kept without the display log group.
   if (&native_zeus_panel && native_zeus_panel[0]) {

@@ -368,7 +368,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_txbatch, CTLTYPE_INT | CTLFLAG_RW | CTLFL
  */
 char PE_builtin_boot_args[] = "armcpu-psci-idle=3";
 
-/* The mode of a running phone, as sheng's kern.unixnu_psci_idle: 0 off, 1 panel off, 2 adaptive, 3 canary, 4 parked. Root writes it. */
+/* The mode of a running phone, as sheng's kern.unixnu_psci_idle: 0 off, 1 panel off, 2 adaptive, 3 canary, 4 parked, 5 stock selection. Root writes it. */
 __attribute__((weak)) int
 armcpu_psci_idle_control(__unused int set, __unused int value)
 {
@@ -394,7 +394,7 @@ sysctl_unixnu_psci_idle SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_psci_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_unixnu_psci_idle, "I", "PSCI idle core power-down (0 off, 1 panel off, 2 adaptive, 3 canary, 4 parked)");
+    0, 0, sysctl_unixnu_psci_idle, "I", "PSCI idle core power-down (0 off, 1 panel off, 2 adaptive, 3 canary, 4 parked, 5 stock selection)");
 
 static int
 sysctl_sweet_usb_poll_us SYSCTL_HANDLER_ARGS

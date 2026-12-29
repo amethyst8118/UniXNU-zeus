@@ -18,7 +18,10 @@ def patch(name, *pairs):
         s = s.replace(old, new, 1)
     os.remove(f'{O}/{name}'); open(f'{O}/{name}', 'w').write(s)
 # The address the firmware reports stays; only an invalid one or the chip maker's default (00:03:7f) is replaced by the board's.
-patch('mac.c', ('\tdevice_get_mac_address(ab->dev, mac_addr);\n',
+patch('mac.c', ('\t\tcomplete_all(&ar->scan.completed);\n\t\tbreak;\n\t}\n}\n',
+                '\t\tcomplete_all(&ar->scan.completed);\n\t\tif (!list_empty(&ar->channel_update_queue))\n'
+                '\t\t\tqueue_work(ar->ab->workqueue, &ar->channel_update_work);\n\t\tbreak;\n\t}\n}\n'),
+      ('\tdevice_get_mac_address(ab->dev, mac_addr);\n',
                 '\tif (!is_valid_ether_addr(ab->mac_addr) ||\n\t    (!ab->mac_addr[0] && ab->mac_addr[1] == 0x03 && ab->mac_addr[2] == 0x7f))\n\t\tnw_board_mac(mac_addr);\n'),
       # Management frames are sent by a work item, and the flush before a disconnect waits for them with the wiphy mutex held. The module has one
       # thread and puts ordinary work off while a mutex is held, so each disconnect waited its 5 s in vain (v186): sent as bottom-half work instead.
@@ -30,7 +33,12 @@ patch('mac.c', ('\tdevice_get_mac_address(ab->dev, mac_addr);\n',
        '\t\tif (ar->allocated_vdev_map & (1LL << arvif->vdev_id)) {\n\t\t\t/* Fill in'))
 # The channel list goes to the firmware without waiting for the end of its country (802.11d) scan. Linux waits up to 20 s on a thread of its own;
 # here that wait held up the join that macOS had just asked for and gives up on after 10 s (v186).
-patch('reg.c', ('\t\tif (ar->state_11d != ATH11K_11D_IDLE) {\n\t\t\tleft = wait', '\t\tif (0) {\n\t\t\tleft = wait'))
+# zeus: nor for a running scan (iOS starts the next one at once; the module's one thread then stood still for that whole scan, and wpa_supplicant,
+# whose requests time out after 3 s, quit): the list stays queued and goes out when the scan ends (__ath11k_mac_scan_finish below).
+patch('reg.c', ('\t\tif (ar->state_11d != ATH11K_11D_IDLE) {\n\t\t\tleft = wait', '\t\tif (0) {\n\t\t\tleft = wait'),
+      ('\tspin_lock_bh(&ar->data_lock);\n\tlist_splice_tail_init(&ar->channel_update_queue, &local_update_list);\n',
+       '\tspin_lock_bh(&ar->data_lock);\n\tif (ar->scan.state != ATH11K_SCAN_IDLE) {\n\t\tspin_unlock_bh(&ar->data_lock);\n\t\treturn;\n\t}\n'
+       '\tlist_splice_tail_init(&ar->channel_update_queue, &local_update_list);\n'))
 # Buffers taken from a destination ring go back to the refill ring even when none of them completed a frame (as in the ath12k copy).
 patch('dp_rx.c', ('\tif (unlikely(!total_msdu_reaped))\n\t\tgoto exit;\n\n\tfor (i = 0; i < ab->num_radios; i++) {\n\t\tif (!num_buffs_reaped[i])',
                   '\tfor (i = 0; i < ab->num_radios; i++) {\n\t\tif (!num_buffs_reaped[i])'),

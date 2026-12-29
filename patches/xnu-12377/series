@@ -34,3 +34,5 @@ cssha-digest-time.patch
 memwired-cs-lazy-page-chunks.patch
 cshash-signed-text-revalidation.patch
 cshash-compressed-text-revalidation.patch
+# Drawing threads on the X2 by the scheduler (UniXNU-marble), instead of zeus-bind-enc; off at boot, see kern.zeus_prime_cpu.
+marble-edge-prime-cpu.patch

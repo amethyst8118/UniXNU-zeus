@@ -25,20 +25,20 @@ def edit(rel, pairs):
 
 edit('osfmk/kern/sched_prim.c', [
     ('void\nthread_bind_during_wakeup(thread_t thread, processor_t processor)\n{\n',
-     '''/* zeus zeus-bind-enc=<cpu>: bind the calling thread to a CPU that is online (proc_info.c, PROC_SELFSET_THREADNAME). */
-extern int zeus_bind_enc_cpu(void);
+     '''/* zeus zeus-bind-enc=<cpu>: bind the calling thread to a CPU that is online (proc_info.c, PROC_SELFSET_THREADNAME). kern.zeus_bind_enc. */
+extern int zeus_bind_enc_value, zeus_bind_enc_cpu(void); int zeus_bind_enc_value = -2;
 extern bool zeus_bind_self(int cpu);
 extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 int
 zeus_bind_enc_cpu(void)
 {
-	static int cached = -2;
+	int cached = zeus_bind_enc_value;
 	if (cached == -2) {
 		int cpu = -1;
 		if (!PE_parse_boot_argn("zeus-bind-enc", &cpu, sizeof(cpu)) || cpu <= 0 || cpu >= MAX_CPUS) {
 			cpu = -1;
 		}
-		cached = cpu;
+		cached = zeus_bind_enc_value = cpu;
 	}
 	return cached;
 }

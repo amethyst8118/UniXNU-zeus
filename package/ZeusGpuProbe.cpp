@@ -81,6 +81,7 @@ struct NativeAdrenoMetalDiagView {
 struct NativeAdrenoOpenRecordView {char name[20]; uint32_t type, macf, res, attach, foreign;};
 extern "C" NativeAdrenoMetalDiagView native_adreno_metal_diag __attribute__((weak));
 extern "C" NativeAdrenoOpenRecordView native_adreno_open_log[8] __attribute__((weak));
+extern "C" volatile uint32_t native_hid_input_events[] __attribute__((weak));   // [6]: touch reports
 extern "C" volatile uint32_t native_legacy_swap_accepted_count __attribute__((weak));   // LegacyDisplayProbe.cpp
 extern "C" int proc_iterate(unsigned flags, int (*callout)(void *, void *), void *arg, int (*filter)(void *, void *), void *filterarg);
 extern "C" const char *proc_name_address(void *p);
@@ -102,6 +103,8 @@ extern "C" {
 // [0] 1 running 2 counter dead 3 votes failing, [1] level, [2] changes, [3] failed votes, [4] busy % of the last 10 s, [5] windows in 10 s,
 // [6..17] % of those 10 s at levels 1..12
 volatile uint32_t zeus_gpu_dcvs[18];
+volatile uint32_t zeus_gpu_dcvs_extra[2];   // touch holds, times over 95 C
+int zeus_gpu_touch = 300;                  // kern.zeus_gpu_touch
 // Die temperatures in 0.1 C: [0] GPU (c263000 #14), [1] hottest performance/prime core (c263000 #5..#13), [2] hottest efficiency core
 // (c265000 #1..#4), [3..5] their peaks. 0x7fffffff: not read.
 volatile int32_t zeus_thermal[6] = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
@@ -1433,6 +1436,11 @@ void dcvsThread(void *, wait_result_t) {
   if (actFloor > top) actFloor = top;
   uint32_t lastSwaps = &native_legacy_swap_accepted_count ? native_legacy_swap_accepted_count : 0;
   unsigned swapAge = 1000;   // 16 ms windows since the display last took a frame
+  // A touch holds the drawing floor from its first report on (zeus_gpu_touch ms after the last one, as sheng's gpu-dcvs touch boost): without it
+  // the first frames of a swipe were made at the idle clock. At 95 C the highest level is the drawing floor until the GPU is under 90 C.
+  uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+  uint64_t touchEnd = 0;
+  bool hot = false;
   if (on) {
     gmuQuietWr(0x23b0e, 0xff000000u);
     gmuQuietWr(0x1f841, (gmuQuietRd(0x1f841) & ~0xffu) | 0x20);
@@ -1467,7 +1475,21 @@ void dcvsThread(void *, wait_result_t) {
     const uint32_t swaps = &native_legacy_swap_accepted_count ? native_legacy_swap_accepted_count : 0;
     swapAge = swaps != lastSwaps ? 0 : swapAge < 1000 ? swapAge + 1 : swapAge;
     lastSwaps = swaps;
-    const unsigned floor = swapAge < 13 ? actFloor : idleFloor;
+    if (&native_hid_input_events && native_hid_input_events[6] != touches) {
+      touches = native_hid_input_events[6];
+      const int hold = __atomic_load_n(&zeus_gpu_touch, __ATOMIC_RELAXED);
+      if (hold > 0) {
+        if (t >= touchEnd) zeus_gpu_dcvs_extra[0] = zeus_gpu_dcvs_extra[0] + 1;
+        nanoseconds_to_absolutetime(uint64_t(hold) * 1000000, &touchEnd);
+        touchEnd += t;
+      }
+    }
+    const int32_t gpuC = zeus_thermal[0];
+    if (gpuC != 0x7fffffff && gpuC != 0) {
+      if (!hot && gpuC >= 950) {hot = true; zeus_gpu_dcvs_extra[1] = zeus_gpu_dcvs_extra[1] + 1;}
+      else if (hot && gpuC < 900) hot = false;
+    }
+    const unsigned floor = swapAge < 13 || t < touchEnd ? actFloor : idleFloor;
     const bool active = busyNs * 100 >= ns || work;
     const uint64_t need = busyNs * kDcvsMHz[cur] * 2 / ns;
     unsigned want = cur, level = 1;
@@ -1481,6 +1503,7 @@ void dcvsThread(void *, wait_result_t) {
     rest = active ? 0 : rest + 1;
     if (rest >= 5) want = floor;
     if (want < floor) want = floor;
+    if (hot && want > actFloor) want = actFloor;
     if (want != cur) {
       const unsigned bw = kDcvsBw[want] > gBwCap ? gBwCap : kDcvsBw[want];
       if (dcvsVote(want, bw)) {cur = want; failed = 0; zeus_gpu_dcvs[1] = cur; zeus_gpu_dcvs[2] = zeus_gpu_dcvs[2] + 1;}

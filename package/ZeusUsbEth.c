@@ -364,9 +364,48 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_txbatch, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 
 /*
  * zeus: switches always set in this kernel (the loader's command line has no room left); name=0 on the command line turns one off.
- * armcpu-psci-idle=3: idle core power-down on CPU 2 only, and only with the panel off.
+ * armcpu-psci-idle=3: idle core power-down on CPU 2 only, and only with the panel off. edge-prime-cpu=-1 and sched_rt_avoid_cpu0=0:
+ * marble-edge-prime-cpu.patch changes nothing until kern.zeus_prime_cpu names the X2.
  */
-char PE_builtin_boot_args[] = "armcpu-psci-idle=3";
+char PE_builtin_boot_args[] = "armcpu-psci-idle=3 edge-prime-cpu=-1 sched_rt_avoid_cpu0=0";
+
+/* One switch of a running phone, within its range: kern.zeus_* (root). */
+extern int marble_edge_prime_cpu, zeus_bind_enc_value, zeus_gpu_touch;
+extern volatile uint32_t marble_prime_stats[4];
+
+static int
+sysctl_zeus_switch SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp)
+	int value = *(int *)arg1, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	if (value < -1 || value > arg2) {
+		return EINVAL;
+	}
+	*(int *)arg1 = value;
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, zeus_prime_cpu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &marble_edge_prime_cpu, 7, sysctl_zeus_switch, "I", "core drawing threads prefer (-1 none, 7 the X2)");
+SYSCTL_PROC(_kern, OID_AUTO, zeus_bind_enc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &zeus_bind_enc_value, 7, sysctl_zeus_switch, "I", "core of backboardd's next Metal encoder thread (-1 not bound)");
+SYSCTL_PROC(_kern, OID_AUTO, zeus_gpu_touch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &zeus_gpu_touch, 2000, sysctl_zeus_switch, "I", "ms the GPU keeps its drawing clock after a touch report (0 off)");
+
+static int
+sysctl_zeus_prime_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char row[96];
+	snprintf(row, sizeof(row), "picked %u kept-off %u pulled %u moved %u", marble_prime_stats[0], marble_prime_stats[1],
+	    marble_prime_stats[2], marble_prime_stats[3]);
+	return sysctl_io_string(req, row, sizeof(row), 0, NULL);
+}
+SYSCTL_PROC(_kern, OID_AUTO, zeus_prime_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_zeus_prime_stats, "A", "what kern.zeus_prime_cpu did");
 
 /* The mode of a running phone, as sheng's kern.unixnu_psci_idle: 0 off, 1 panel off, 2 adaptive, 3 canary, 4 parked, 5 stock selection. Root writes it. */
 __attribute__((weak)) int

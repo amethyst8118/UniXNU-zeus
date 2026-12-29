@@ -1,0 +1,512 @@
+UniXNU-marble (SM7475: 4 A510, 3 A710, 1 X2, the core layout of zeus) 0f5536be, patches/xnu-11417, unchanged except that its second
+real-time pick is XNU's own while the feature is off: foreground and drawing threads
+prefer the idle X2, background threads leave it. zeus boots with edge-prime-cpu=-1 (off); kern.zeus_prime_cpu=7 turns it on.
+
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -660,6 +660,10 @@
+ 	atomic_bit_clear(&processor->processor_set->cpu_running_cluster_shared_rsrc_thread[CLUSTER_SHARED_RSRC_TYPE_NATIVE_FIRST], processor->cpu_id, memory_order_relaxed);
+ 	sched_edge_stir_the_pot_clear_registry_entry();
+ #endif /* CONFIG_SCHED_EDGE */
++#if __AMP__
++	extern void marble_sched_clear_prime_cpu_role(processor_t processor);
++	marble_sched_clear_prime_cpu_role(processor);
++#endif /* __AMP__ */
+ 	SCHED(update_pset_load_average)(processor->processor_set, 0);
+ }
+ 
+@@ -693,6 +697,10 @@
+ #endif /* CONFIG_SCHED_SMT */
+ 	processor->current_is_bound = thread->bound_processor != PROCESSOR_NULL;
+ 	processor->current_is_eagerpreempt = thread_is_eager_preempt(thread);
++#if __AMP__
++	extern void marble_sched_update_prime_cpu_role(processor_t processor, thread_t thread);
++	marble_sched_update_prime_cpu_role(processor, thread);
++#endif /* __AMP__ */
+ 	if (pset_lock_held) {
+ 		/* Only update the pset load average when the pset lock is held */
+ 		SCHED(update_pset_load_average)(processor->processor_set, 0);
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -167,6 +167,112 @@
+ #define         MAX_POLL_QUANTA                 2
+ TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
+ 
++/*
++ * marble: Prime core (Cortex-X2, phys_id affinity1 == 7 -> cpu6 under cpus=7,
++ * cpu7 under cpus=8) preference in PSET_AMP_P. Auto-detected at
++ * sched_edge_cpu_init_completed() unless overridden by edge-prime-cpu boot-arg
++ * (-1 disables).
++ *
++ * marble_prime_stats[0]: idle picks placed on Prime X2
++ * marble_prime_stats[1]: UT/BG threads steered off idle Prime X2 onto A710
++ * marble_prime_stats[2]: idle Prime X2 rebalance pulls from running A710
++ * marble_prime_stats[3]: AST_QUANTUM/REBALANCE avoids off A710 to idle Prime X2
++ */
++int marble_edge_prime_cpu = -1;
++int marble_edge_ep_bg_keep = 1;
++extern int sched_avoid_cpu0;
++volatile uint32_t sheng_sched_low_power = 0;
++volatile uint32_t marble_prime_stats[4];
++#if __AMP__
++static uint32_t marble_cpu_running_role[64];
++
++uint32_t marble_sched_thread_prime_role(thread_t thread);
++uint32_t marble_sched_cpu_running_role(int cpuid);
++void marble_sched_update_prime_cpu_role(processor_t processor, thread_t thread);
++void marble_sched_clear_prime_cpu_role(processor_t processor);
++
++/*
++ * Role classification:
++ *   0: idle, UT, or BG (keep off Prime X2 when any A710 core is idle)
++ *   1: DF (prefer idle Prime X2, yield to IN/FG/CRITICAL)
++ *   2: FIXPRI, FG, IN, or THREAD_GROUP_FLAGS_CRITICAL (prefer Prime X2 over DF/UT/BG)
++ */
++uint32_t
++marble_sched_thread_prime_role(thread_t thread)
++{
++	if (thread == THREAD_NULL || (thread->state & TH_IDLE) != 0) {
++		return 0u;
++	}
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = thread_group_get(thread);
++	if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0u) {
++		return 2u;
++	}
++#endif
++	if (thread->th_sched_bucket <= TH_BUCKET_SHARE_IN || thread->sched_pri >= BASEPRI_FOREGROUND) {
++		return 2u;
++	}
++	if (thread->th_sched_bucket <= TH_BUCKET_SHARE_DF) {
++		return 1u;
++	}
++	return 0u;
++}
++
++uint32_t
++marble_sched_cpu_running_role(int cpuid)
++{
++	if (cpuid < 0 || cpuid >= 64) {
++		return 0u;
++	}
++	return os_atomic_load(&marble_cpu_running_role[cpuid], acquire);
++}
++
++void
++marble_sched_update_prime_cpu_role(processor_t processor, thread_t thread)
++{
++	if (processor != PROCESSOR_NULL && processor->cpu_id >= 0 && processor->cpu_id < 64) {
++		os_atomic_store(&marble_cpu_running_role[processor->cpu_id], marble_sched_thread_prime_role(thread), release);
++	}
++}
++
++void
++marble_sched_clear_prime_cpu_role(processor_t processor)
++{
++	if (processor != PROCESSOR_NULL && processor->cpu_id >= 0 && processor->cpu_id < 64) {
++		os_atomic_store(&marble_cpu_running_role[processor->cpu_id], 0u, release);
++	}
++}
++
++static inline int
++marble_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next, thread_t thread)
++{
++	if (pset->pset_type == PSET_AMP_P && marble_edge_prime_cpu >= 0 && marble_edge_prime_cpu < 64) {
++		const uint64_t prime_bit = 1ULL << marble_edge_prime_cpu;
++		const uint32_t role = marble_sched_thread_prime_role(thread);
++		const bool low_power = __atomic_load_n(&sheng_sched_low_power, __ATOMIC_RELAXED) != 0 &&
++		    thread->sched_pri <= BASEPRI_DEFAULT;
++		if (role >= 1u && !low_power) {
++			if ((map & prime_bit) != 0) {
++				os_atomic_inc(&marble_prime_stats[0], relaxed);
++				return marble_edge_prime_cpu;
++			}
++		} else if ((map & ~prime_bit) != 0) {
++			if ((map & prime_bit) != 0) {
++				os_atomic_inc(&marble_prime_stats[1], relaxed);
++			}
++			map &= ~prime_bit;
++		}
++	}
++	if (use_next) {
++		int cpuid = lsb_next(map, last_chosen);
++		if (cpuid >= 0) {
++			return cpuid;
++		}
++	}
++	return lsb_first(map);
++}
++#endif /* __AMP__ */
++
+ #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
+ int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
+ 
+@@ -530,6 +636,8 @@
+ 	if (PE_parse_boot_argn("direct_handoff", &direct_handoff, sizeof(direct_handoff))) {
+ 		allow_direct_handoff = direct_handoff;
+ 	}
++	(void)PE_parse_boot_argn("edge-ep-bg-keep", &marble_edge_ep_bg_keep, sizeof(marble_edge_ep_bg_keep));
++	(void)PE_parse_boot_argn("sched_rt_avoid_cpu0", &sched_avoid_cpu0, sizeof(sched_avoid_cpu0));
+ 
+ #if DEVELOPMENT || DEBUG
+ 	if (PE_parse_boot_argn("enable_skstsct", &enable_task_set_cluster_type, sizeof(enable_task_set_cluster_type))) {
+@@ -2103,11 +2211,8 @@
+ 	simple_unlock(&sched_vm_group_list_lock);
+ }
+ 
+-#if defined(__x86_64__)
++/* fuxi/marble: avoid cpu0 for RT so boot core stays clear of RT contention (overridable via sched_rt_avoid_cpu0=0). */
+ #define SCHED_AVOID_CPU0 1
+-#else
+-#define SCHED_AVOID_CPU0 0
+-#endif
+ 
+ int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
+ int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
+@@ -5144,6 +5249,24 @@
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++#if __AMP__
++						if (pset->pset_type == PSET_AMP_P && marble_edge_prime_cpu >= 0 && marble_edge_prime_cpu < 64 &&
++						    thread->sched_pri < BASEPRI_RTQUEUES) {
++							const uint64_t prime_bit = 1ULL << marble_edge_prime_cpu;
++							const uint32_t role = marble_sched_thread_prime_role(thread);
++							if (role >= 1u && processor->cpu_id != marble_edge_prime_cpu &&
++							    (idle_map & prime_bit) != 0) {
++								processor = PROCESSOR_NULL;
++								break;
++							}
++							if (role == 0u && processor->cpu_id == marble_edge_prime_cpu &&
++							    (idle_map & ~prime_bit) != 0) {
++								os_atomic_inc(&marble_prime_stats[1], relaxed);
++								processor = PROCESSOR_NULL;
++								break;
++							}
++						}
++#endif /* __AMP__ */
+ 						return processor;
+ 					}
+ 				}
+@@ -5219,10 +5342,14 @@
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
++#if __AMP__
++		int cpuid = marble_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true, thread);
++#else
+ 		int cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
+ 		if (cpuid < 0) {
+ 			cpuid = lsb_first(preferred_idle_map);
+ 		}
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
+@@ -5234,10 +5361,14 @@
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++#if __AMP__
++			cpuid = marble_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true, thread);
++#else
+ 			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
+ 			if (cpuid < 0) {
+ 				cpuid = lsb_first(non_avoided_idle_map);
+ 			}
++#endif
+ 			if (cpuid >= 0) {
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+@@ -5248,7 +5379,11 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
++#if __AMP__
++		cpuid = marble_pick_idle_cpu(pset, idle_map, -1, false, thread);
++#else
+ 		cpuid = lsb_first(idle_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+@@ -5268,12 +5403,24 @@
+ 		}
+ 
+ 		active_map = bit_ror64(active_map, (pset->last_chosen + 1));
++#if __AMP__
++		const bool pset_has_prime = (pset->pset_type == PSET_AMP_P && marble_edge_prime_cpu >= 0 && marble_edge_prime_cpu < 64);
++		const uint32_t thread_prime_role = pset_has_prime ? marble_sched_thread_prime_role(thread) : 0u;
++#endif
+ 		for (int rotid = lsb_first(active_map); rotid >= 0; rotid = lsb_next(active_map, rotid)) {
+ 			cpuid = ((rotid + pset->last_chosen + 1) & 63);
+ 			processor = processor_array[cpuid];
+ 
+ 			integer_t cpri = processor->current_pri;
+-			if (cpri < lowest_priority) {
++			if (cpri < lowest_priority
++#if __AMP__
++			    || (pset_has_prime && cpri == lowest_priority && lp_processor != PROCESSOR_NULL &&
++			        ((thread_prime_role == 0u &&
++			          lp_processor->cpu_id == marble_edge_prime_cpu && cpuid != marble_edge_prime_cpu) ||
++			         (thread_prime_role >= 1u &&
++			          cpuid == marble_edge_prime_cpu && lp_processor->cpu_id != marble_edge_prime_cpu)))
++#endif
++			    ) {
+ 				lowest_priority = cpri;
+ 				lp_processor = processor;
+ 			}
+@@ -9471,11 +9618,9 @@
+ processor_is_fast_track_candidate_for_realtime_thread(processor_set_t pset, processor_t processor)
+ {
+ 	int cpuid = processor->cpu_id;
+-#if defined(__x86_64__)
+ 	if (sched_avoid_cpu0 && (cpuid == 0)) {
+ 		return false;
+ 	}
+-#endif
+ 
+ 	cpumap_t fasttrack_map = pset_available_cpumap(pset) & ~pset->pending_AST_URGENT_cpu_mask & ~pset->realtime_map;
+ 
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -4709,6 +4709,23 @@
+ 		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
+ 		int highest_populated_bucket = lsb_first(populated_queues);
+ 		if (highest_populated_bucket != -1) {
++#if __AMP__
++			/* fuxi/marble: keep E-preferred UT/BG threads on A510 (separate rail)
++			 * instead of stealing onto Gold/Prime while Prime X2 runs active work. */
++			extern int marble_edge_ep_bg_keep;
++			extern int marble_edge_prime_cpu;
++			extern uint32_t marble_sched_cpu_running_role(int cpuid);
++			if (marble_edge_ep_bg_keep != 0 &&
++			    idle_pset->pset_type == PSET_AMP_P &&
++			    steal_from_pset->pset_type == PSET_AMP_E &&
++			    silo_id != idle_pset->pset_id &&
++			    highest_populated_bucket >= TH_BUCKET_SHARE_UT &&
++			    pset_available_cpu_count(steal_from_pset) > 0 &&
++			    marble_edge_prime_cpu >= 0 &&
++			    marble_sched_cpu_running_role(marble_edge_prime_cpu) >= 1u) {
++				continue;
++			}
++#endif
+ 			sched_clutch_edge silo_edge =
+ 			    sched_edge_config_get(silo_id, idle_pset->pset_id, highest_populated_bucket);
+ 			if (silo_edge.sce_steal_allowed || (silo_id == idle_pset->pset_id)) {
+@@ -4780,6 +4797,21 @@
+ 		    sched_edge_steal_silo_from_pset_id(silo_id, &steal_from_pset->pset_clutch_root);
+ 		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
+ 		for (int bucket = lsb_first(populated_queues); bucket >= 0; bucket = lsb_next(populated_queues, bucket)) {
++#if __AMP__
++			extern int marble_edge_ep_bg_keep;
++			extern int marble_edge_prime_cpu;
++			extern uint32_t marble_sched_cpu_running_role(int cpuid);
++			if (marble_edge_ep_bg_keep != 0 &&
++			    idle_pset->pset_type == PSET_AMP_P &&
++			    steal_from_pset->pset_type == PSET_AMP_E &&
++			    silo_id != idle_pset->pset_id &&
++			    bucket >= TH_BUCKET_SHARE_UT &&
++			    pset_available_cpu_count(steal_from_pset) > 0 &&
++			    marble_edge_prime_cpu >= 0 &&
++			    marble_sched_cpu_running_role(marble_edge_prime_cpu) >= 1u) {
++				break;
++			}
++#endif
+ 			sched_clutch_edge silo_edge = sched_edge_config_get(silo_id, idle_pset->pset_id, bucket);
+ 			if ((silo_edge.sce_steal_allowed == false) && (silo_id != idle_pset->pset_id)) {
+ 				/*
+@@ -5573,7 +5605,33 @@
+ 	if (thread->bound_processor == processor) {
+ 		/* Thread is bound here */
+ 		return false;
++	}
++
++#if __AMP__
++	extern int marble_edge_prime_cpu;
++	extern volatile uint32_t marble_prime_stats[4];
++	extern uint32_t marble_sched_thread_prime_role(thread_t thread);
++	if (processor->processor_set->pset_type == PSET_AMP_P &&
++	    marble_edge_prime_cpu >= 0 && marble_edge_prime_cpu < 64 &&
++	    thread->sched_pri < BASEPRI_RTQUEUES &&
++	    (reason & (AST_QUANTUM | AST_REBALANCE)) != 0) {
++		processor_set_t pset = processor->processor_set;
++		const uint64_t prime_bit = 1ULL << marble_edge_prime_cpu;
++		const uint32_t role = marble_sched_thread_prime_role(thread);
++		const uint64_t avail_idle = pset->cpu_state_map[PROCESSOR_IDLE] &
++		    pset->recommended_bitmask & ~pset->pending_AST_URGENT_cpu_mask;
++		if (role >= 1u && processor->cpu_id != marble_edge_prime_cpu &&
++		    (avail_idle & prime_bit) != 0) {
++			os_atomic_inc(&marble_prime_stats[3], relaxed);
++			return true;
++		}
++		if (role == 0u && processor->cpu_id == marble_edge_prime_cpu &&
++		    (avail_idle & ~prime_bit) != 0) {
++			os_atomic_inc(&marble_prime_stats[1], relaxed);
++			return true;
++		}
+ 	}
++#endif /* __AMP__ */
+ 
+ 	/*
+ 	 * On quantum expiry, check the migration bitmask if this thread should be migrated off this core.
+@@ -5752,9 +5810,66 @@
+  * Called with idle_pset's lock held but drops it before returning.
+  */
+ static bool
+-sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pset)
++sched_edge_balance(processor_t idle_processor, processor_set_t idle_pset)
+ {
+ 	assert(idle_processor == current_processor());
++#if __AMP__
++	extern int marble_edge_prime_cpu;
++	extern volatile uint32_t marble_prime_stats[4];
++	extern uint32_t marble_sched_cpu_running_role(int cpuid);
++	/* Active pull onto idle Prime X2: if an A710 core is running an unbound
++	 * non-RT compute/UI thread (role >= 1), request rebalance onto Prime X2
++	 * immediately (rate-limited to >= 500 us). */
++	if (idle_pset->pset_type == PSET_AMP_P &&
++	    marble_edge_prime_cpu >= 0 && marble_edge_prime_cpu < 64 &&
++	    idle_processor->cpu_id == marble_edge_prime_cpu) {
++		static uint64_t marble_prime_pull_interval_abs;
++		static uint64_t marble_prime_last_pull_abs;
++		uint64_t interval = os_atomic_load(&marble_prime_pull_interval_abs, relaxed);
++		if (interval == 0) {
++			nanoseconds_to_absolutetime(2000ULL * NSEC_PER_USEC, &interval);
++			os_atomic_store(&marble_prime_pull_interval_abs, interval, relaxed);
++		}
++		const uint64_t now = mach_absolute_time();
++		const uint64_t last = os_atomic_load(&marble_prime_last_pull_abs, relaxed);
++		if (last == 0 || (now > last && (now - last) >= interval)) {
++			uint64_t running_map = idle_pset->cpu_state_map[PROCESSOR_RUNNING] &
++			    ~os_atomic_load(&idle_pset->pending_AST_PREEMPT_cpu_mask, relaxed) &
++			    ~(1ULL << marble_edge_prime_cpu);
++			int best_cpu = -1;
++			uint32_t best_role = 0;
++			integer_t best_pri = -1;
++			for (int cpuid = lsb_first(running_map); cpuid >= 0; cpuid = lsb_next(running_map, cpuid)) {
++				const uint32_t cand_role = marble_sched_cpu_running_role(cpuid);
++				if (cand_role < 1u) {
++					continue;
++				}
++				processor_t cand = processor_array[cpuid];
++				if (cand == PROCESSOR_NULL || cand->current_is_bound || cand->current_pri >= BASEPRI_RTQUEUES) {
++					continue;
++				}
++				if (cand_role > best_role || (cand_role == best_role && cand->current_pri > best_pri)) {
++					best_role = cand_role;
++					best_pri = cand->current_pri;
++					best_cpu = cpuid;
++				}
++			}
++			if (best_cpu >= 0) {
++				processor_t target_cpu = processor_array[best_cpu];
++				sched_ipi_type_t ipi_type = sched_ipi_action(target_cpu, NULL, SCHED_IPI_EVENT_REBALANCE);
++				if (ipi_type != SCHED_IPI_NONE) {
++					os_atomic_store(&marble_prime_last_pull_abs, now, relaxed);
++					os_atomic_inc(&marble_prime_stats[2], relaxed);
++					pset_unlock(idle_pset);
++					sched_ipi_perform(target_cpu, ipi_type);
++					return true;
++				}
++			}
++		}
++	}
++#else
++	(void)idle_processor;
++#endif
+ 	pset_unlock(idle_pset);
+ 
+ 	/*
+@@ -6440,6 +6555,34 @@
+ 			os_atomic_or(&sched_edge_non_p_core_map, pset->cpu_bitmask, relaxed);
+ 		}
+ 	}
++#if __AMP__
++	{
++		extern int marble_edge_prime_cpu;
++		int prime_arg = -2;
++		(void)PE_parse_boot_argn("edge-prime-cpu", &prime_arg, sizeof(prime_arg));
++		if (prime_arg >= -1 && prime_arg < 64) {
++			marble_edge_prime_cpu = prime_arg;
++		} else {
++			const ml_topology_info_t *topo = ml_get_topology_info();
++			int detected = -1;
++			int last_p = -1;
++			for (unsigned int i = 0; i < topo->num_cpus; i++) {
++				if (topo->cpus[i].cluster_type != CLUSTER_TYPE_P) {
++					continue;
++				}
++				const int cid = (int)topo->cpus[i].cpu_id;
++				if (cid > last_p) {
++					last_p = cid;
++				}
++				if (((topo->cpus[i].phys_id >> 8) & 0xffu) == 7u) {
++					detected = cid;
++				}
++			}
++			marble_edge_prime_cpu = (detected >= 0) ? detected : last_p;
++		}
++		kprintf("marble: edge prime cpu=%d\n", marble_edge_prime_cpu);
++	}
++#endif /* __AMP__ */
+ 	/* Build policy table for setting edge weight tunables based on pset types */
+ 	sched_clutch_edge edge_config_defaults[MAX_PSET_TYPES][MAX_PSET_TYPES];
+ 	sched_clutch_edge free_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -1073,6 +1073,22 @@
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT*/
++extern int sched_avoid_cpu0;
++#if __AMP__
++extern int marble_edge_prime_cpu;
++static inline int
++marble_rt_pick_p_cpu(cpumap_t map)
++{
++	if (map == 0) {
++		return -1;
++	}
++	if (marble_edge_prime_cpu >= 0 && marble_edge_prime_cpu < 64 && bit_test(map, marble_edge_prime_cpu)) {
++		return marble_edge_prime_cpu;
++	}
++	return lsb_first(map);
++}
++#endif /* __AMP__ */
++
+ /* pset is locked */
+ processor_t
+ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_processor, bool skip_spills)
+@@ -1084,8 +1100,15 @@
+ 	if (skip_spills) {
+ 		cpu_map &= ~pset->rt_pending_spill_cpu_mask;
+ 	}
++	if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && (cpu_map & ~1ULL) != 0) {
++		bit_clear(cpu_map, 0);
++	}
+ 
++#if __AMP__
++	int rotid = (pset->pset_type == PSET_AMP_P) ? marble_rt_pick_p_cpu(cpu_map) : lsb_first(cpu_map);
++#else
+ 	int rotid = lsb_first(cpu_map);
++#endif
+ 	if (rotid >= 0) {
+ 		return processor_array[rotid];
+ 	}
+@@ -1099,8 +1122,15 @@
+ 	cpumap_t non_realtime_map = pset_available_cpumap(pset) & ~pset->realtime_map;
+ 	if (bit_count(non_realtime_map) > rt_runq_count(pset)) {
+ 		cpu_map = non_realtime_map;
++		if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && (cpu_map & ~1ULL) != 0) {
++			bit_clear(cpu_map, 0);
++		}
+ 		assert(cpu_map != 0);
++#if __AMP__
++		int cpuid = (pset->pset_type == PSET_AMP_P && marble_edge_prime_cpu >= 0) ? marble_rt_pick_p_cpu(cpu_map) : bit_first(cpu_map);
++#else
+ 		int cpuid = bit_first(cpu_map);
++#endif
+ 		assert(cpuid >= 0);
+ 		return processor_array[cpuid];
+ 	}

@@ -67,6 +67,11 @@ if ssh_key.is_file():
     for name in ('unixnu-sshd', 'unixnu-dropbear', 'unixnu-sh', 'unixnu-toybox', 'unixnu-oslogstream'):
         shutil.copy2(ssh_build / name, out / 'bin' / name)
         sign(out / 'bin' / name, 'org.unixnu.' + name[7:], {**free, **(logs if name == 'unixnu-oslogstream' else {})})
+    # iOS has no sysctl command: reads or sets one kernel setting over SSH
+    control = out / 'bin/unixnu-sysctl'
+    subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk, '-Os', '-Wall', '-Wextra', '-Werror',
+                    Path(__file__).resolve().parents[1] / 'userspace/ssh/unixnu-sysctl.c', '-o', control], check=True)
+    sign(control, 'org.unixnu.sysctl', free)
     (out / 'etc/wifi/ssh').mkdir()
     (out / 'etc/wifi/ssh/authorized_keys').write_text(key[1] + '\n')
     (out / 'daemons/org.unixnu.sshd.plist').write_bytes(plistlib.dumps({

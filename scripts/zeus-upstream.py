@@ -75,6 +75,10 @@ def apply(root, what):
             need(root, head, repo, pin)
             git(repo, 'checkout', '-q', '--detach', pin)
         for p in patches:
+            if name:    # a file the patch creates outlives the reset above: remove the last run's copy, nothing else
+                for new in re.findall(r'^--- /dev/null\n\+\+\+ b/(\S+)$', p.read_text(errors='replace'), re.M):
+                    if git(repo, 'ls-files', '--error-unmatch', new, check=False).returncode:
+                        (repo / new).unlink(missing_ok=True)
             git(repo, 'apply', str(p))
             print(f'applied {label}/{p.name}')
 

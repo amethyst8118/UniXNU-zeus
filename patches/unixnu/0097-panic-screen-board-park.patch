@@ -1,0 +1,41 @@
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -218,11 +218,15 @@
+         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
+             raise SystemExit('Invalid _boot_progress_panic_text')
+         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
++    # Optional: the board's end of a panic, instead of the park loop (zeus: a countdown on the panicked core, then PSCI SYSTEM_OFF).
++    board_park = symbols.get('_zeus_panic_park')
++    if board_park:
++        definitions.append('-DBOARD_PARK=1')
+     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
+                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', '-fomit-frame-pointer', f'-DVINFO={VINFO_VA:#x}UL',
+                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
+     script = workdir / 'panic.ld'
+-    script.write_text('SECTIONS { . = %#x; .text : { *(.text.a_entry) *(.text.a_common) *(.text*) *(.rodata*) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) } }\n' % va)
++    script.write_text((f'board_panic_park = {board_park:#x};\n' if board_park else '') + 'SECTIONS { . = %#x; .text : { *(.text.a_entry) *(.text.a_common) *(.text*) *(.rodata*) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) } }\n' % va)
+     size = tool('llvm-size')
+     sizes = subprocess.run([size, '--format=berkeley', obj], capture_output=True, text=True, check=True).stdout.splitlines()[-1].split()
+     if int(sizes[1]) or int(sizes[2]):
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -40,6 +40,11 @@
+ #endif
+ #define PANIC_TEXT_BYTES 2048   /* boot_progress_panic_text: a data abort's message with every register, then the frames */
+ 
++#ifdef BOARD_PARK
++/* zeus: the board's own end of a panic (package/BootLog.c), one branch, since this padding is full. */
++extern __attribute__((noreturn)) void board_panic_park (void);
++#define park board_panic_park
++#else
+ __attribute__((noreturn)) static void park (void)
+ {
+   for (;;) {
+@@ -49,6 +54,7 @@
+     __asm__ volatile ("wfi" ::: "memory");
+   }
+ }
++#endif
+ 
+ static void put (struct ctx *g, u8 c)
+ {

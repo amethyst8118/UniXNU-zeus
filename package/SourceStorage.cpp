@@ -51,7 +51,7 @@ extern "C" const char *volatile native_ufs_root_failure;
 extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
 // Starts the log writer (BootLog.c); the board page calls it when that page is built in.
 extern "C" void boot_log_tick(unsigned now);
-extern "C" int zeus_panic_off_poll(void);   // BootLog.c: switches the phone off a minute after a panic
+extern "C" int zeus_panicked(void);   // BootLog.c
 extern "C" volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
 extern "C" const char *volatile boot_log_open_refusal;
 
@@ -71,11 +71,10 @@ static void boot_log_check(void *, wait_result_t)
               boot_log_rounds, boot_log_errors, boot_log_open_refusal ? boot_log_open_refusal : "no refusal");
     uint32_t last = boot_log_rounds;
     for (unsigned still = 0; boot_log_state == 2; IOSleep(1000)) {
-        const int panicked = zeus_panic_off_poll();   // then no second panic from here: it would stop this thread's core too
         const uint32_t now = boot_log_rounds;
         still = now == last ? still + 1 : 0;
         last = now;
-        if (still >= 20 && !panicked)
+        if (still >= 20 && !zeus_panicked())
             panic("SourceStorage: log writer stalled for 20 s after %u rounds (errors %u)", now, boot_log_errors);
     }
 }

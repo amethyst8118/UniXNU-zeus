@@ -47,6 +47,14 @@ sign(netsetup, 'org.unixnu.wifi.netsetup')
 (out / 'daemons/org.unixnu.wifi.netsetup.plist').write_bytes(plistlib.dumps({
     'Label': 'org.unixnu.wifi.netsetup', 'ProgramArguments': ['/usr/libexec/unixnu-netsetup'], 'RunAtLoad': True, 'UserName': 'root',
     'StandardErrorPath': '/private/var/log/unixnu-netsetup.log', 'ProcessType': 'Interactive'}))
+# Installs an IPA the owner downloads as install-*.ipa (userspace/unixnu-ipawatch.m, with AppSync's unixnu-appinst).
+ipawatch = out / 'bin/unixnu-ipawatch'
+subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk, '-fobjc-arc', '-Os', '-Wall', '-Wextra', '-Werror', '-framework',
+                'Foundation', Path(__file__).resolve().parents[1] / 'userspace/unixnu-ipawatch.m', '-o', ipawatch], check=True)
+sign(ipawatch, 'org.unixnu.ipawatch')
+(out / 'daemons/org.unixnu.ipawatch.plist').write_bytes(plistlib.dumps({
+    'Label': 'org.unixnu.ipawatch', 'ProgramArguments': ['/usr/libexec/unixnu-ipawatch'], 'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 30,
+    'UserName': 'root', 'EnvironmentVariables': {'TMPDIR': '/private/var/tmp/'}, 'StandardErrorPath': '/private/var/log/unixnu-ipawatch.log'}))
 binary = out / 'bin/unixnu-wpa_supplicant'
 shutil.copy2(module / 'out/wpa-ios/bin/wpa_supplicant', binary)
 sign(binary, 'org.unixnu.wifi.supplicant')

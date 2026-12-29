@@ -17,6 +17,9 @@ uke-idle-timer-rearm.patch
 zeus-migration-rerun.patch
 zeus-launchd-cache-overlay.patch
 zeus-staged-union.patch
+# Apps that Apple has not signed (appsync=1): trust their code when it is loaded; installd with UniXNU's adapter.
+sheng-appsync-user-trust.patch
+zeus-appsync-runtime.patch
 # GPU memory pool, encoder thread placement.
 gpupool-device-pager-close.patch
 zeus-bind-enc.patch

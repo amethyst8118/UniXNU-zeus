@@ -1,0 +1,42 @@
+--- a/scripts/unixnu/runtime.py
++++ b/scripts/unixnu/runtime.py
+@@ -140,7 +140,7 @@
+                    gpu_backend=gpu_backend, page_size=page_size, apple_auth_compat=want_apple_auth,
+                    gpu_addon=str(Path(addon).expanduser().resolve()) if addon else None,
+                    trust_cache=str(Path(trust).expanduser().resolve()) if trust else None)
+-    if spec.get('appsync'):
++    if spec.get('appsync') and not spec.get('appsync_tool'):   # a board's own tool knows its OS build
+         if spec.get('target') != 'ios27' or spec.get('build') != '24A446':
+             raise Error('AppSync currently requires the inspected iPadOS 27 build 24A446')
+     bluetooth = getattr(ctx, 'modules', {}).get(('driver', 'QcaBluetooth'))
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -703,13 +703,15 @@
+             (out / ('firmware-' + stem + '.json')).write_bytes((stage / 'report.json').read_bytes())
+         appsync_report = None
+         if request.get('appsync'):
+-            if (request.get('target'), request.get('build')) != ('ios27', '24A446'):
++            tool = request.get('appsync_tool')   # the board's own adapter for another OS build
++            if not tool and (request.get('target'), request.get('build')) != ('ios27', '24A446'):
+                 raise ValueError('AppSync requires iPadOS 27 build 24A446')
+             appsync = work / 'appsync'
+             mount_work = work / 'appsync-os'
+             mount_work.mkdir()
+             with os_mount(request['os_image'], mount_work) as mount:
+-                script('appsync/build.py', '--os-root', mount, '--output', appsync, '--pagesize', str(pagesize))
++                run(sys.executable, Path(request['device']) / tool if tool else ROOT / 'scripts/appsync/build.py', '--os-root', mount,
++                    '--output', appsync, '--pagesize', str(pagesize), cwd=ROOT)
+             appsync_report = json.loads((appsync / 'report.json').read_text())
+             directories = [arg for prefix, directory in appsync_report['directories'].items()
+                            for arg in (prefix, appsync / directory)]
+--- a/scripts/appsync/signer.py
++++ b/scripts/appsync/signer.py
+@@ -51,7 +51,7 @@ def build(output, host=False):
+     cache.mkdir(parents=True, exist_ok=True)
+     sdk_name = 'macosx' if host else 'iphoneos'
+     sdk = subprocess.check_output(['xcrun', '--sdk', sdk_name, '--show-sdk-path'], text=True).strip()
+-    target = 'arm64-apple-macos12.0' if host else 'arm64e-apple-ios27.0'
++    target = 'arm64-apple-macos12.0' if host else 'arm64e-apple-ios' + os.environ.get('UNIXNU_IOS_MIN', '27.0')
+     openssl_target = 'darwin64-arm64-cc' if host else 'unixnu-ios'
+     identity = dict(sources=SOURCES, builder=sha(__file__), wrapper=sha(ROOT / 'ldid-library.cpp'), sdk=sdk,
+                     target=target, openssl_target=openssl_target, ldid_patch=sha(ROOT / 'ldid-adhoc.patch'),

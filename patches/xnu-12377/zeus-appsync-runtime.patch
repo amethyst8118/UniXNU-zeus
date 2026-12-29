@@ -1,0 +1,43 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 608e88e..dab9678 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8627,6 +8627,7 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+ }
+ /* zeus: the launchd cache and libexec overlays (BootLog prints them). */
+ volatile int zeus_launchd_cache_stage, zeus_launchd_cache_status, zeus_libexec_stage, zeus_libexec_status;
++volatile int zeus_appsync_stage[3], zeus_appsync_status[3];   /* library, installd, helper */
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8672,6 +8673,30 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 		printf("zeus: launchd cache overlay stage %d status %d, libexec stage %d status %d\n", zeus_launchd_cache_stage,
+ 		    zeus_launchd_cache_status, zeus_libexec_stage, zeus_libexec_status);
+ 	}
++	/*
++	 * zeus AppSync (after UniXNU-sheng's sheng-appsync-runtime.patch): owner-signed copies of installd and its helper at the paths of the
++	 * system's own, which load /usr/lib/UniXNUAppSync.dylib. The library comes first: without it nothing is replaced. SpringBoard's files
++	 * stay untouched (a volume over its bundle broke its LaunchServices record on fuxi): it loads the library through the GPU plugin.
++	 */
++	uint32_t appsync = 0;
++	PE_parse_boot_argn("appsync", &appsync, sizeof(appsync));
++	if (appsync == 1) {
++		static const char lib_source[] = "/private/var/ngpu/appsync/lib", lib_point[] = "/usr/lib";
++		static const char exec_source[] = "/private/var/ngpu/appsync/libexec", exec_point[] = "/usr/libexec";
++		static const char helper_source[] = "/private/var/ngpu/appsync/helper";
++#define ZEUS_MI_HELPER "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc"
++		static const char helper_point[] = ZEUS_MI_HELPER;
++		native_gpu_addon_mount(p, scratch, 0x600, lib_source, sizeof(lib_source), lib_point, sizeof(lib_point),
++		    "/usr/lib/dyld", "/usr/lib/UniXNUAppSync.dylib", &zeus_appsync_stage[0], &zeus_appsync_status[0]);
++		if (zeus_appsync_stage[0] == 5 && zeus_appsync_status[0] == 0) {
++			native_gpu_addon_mount(p, scratch, 0x600, exec_source, sizeof(exec_source), exec_point, sizeof(exec_point),
++			    "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-appinst", &zeus_appsync_stage[1], &zeus_appsync_status[1]);
++			native_gpu_addon_mount(p, scratch, 0x600, helper_source, sizeof(helper_source), helper_point, sizeof(helper_point),
++			    ZEUS_MI_HELPER "/Info.plist", ZEUS_MI_HELPER "/UniXNUAppSync.runtime", &zeus_appsync_stage[2], &zeus_appsync_status[2]);
++		}
++		printf("zeus: appsync library stage %d status %d, installd %d/%d, helper %d/%d\n", zeus_appsync_stage[0], zeus_appsync_status[0],
++		    zeus_appsync_stage[1], zeus_appsync_status[1], zeus_appsync_stage[2], zeus_appsync_status[2]);
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

@@ -9,6 +9,7 @@ commit = "10ff21718285eb188870e6d63751f861203697f8"
 "zzzzzzzzzzz-sheng-edge-matrix.patch" = {}
 "sheng-platform-sleep.patch" = {}
 "sheng-psci-idle.patch" = {}
+"sheng-appsync-user-trust.patch" = {}
 # The Apple-logo stall: the dyld pager held a source page while it waited for another (securityd's __DATA).
 "vmwait-dyld-pager-source-release.patch" = {}
 
@@ -39,8 +40,7 @@ drop_hunks = ["sheng_prof_ring", "per-interrupt sampling"]
 "sheng-tmp-dyld-initial-page-workaround.patch" = "macOS 27.3 only"
 "sheng-wifi-launchd-cache.patch" = "Wi-Fi is not ported"
 "sheng-bluetooth-runtime.patch" = "Bluetooth is not ported"
-"sheng-appsync-runtime.patch" = "not wanted so far"
-"sheng-appsync-user-trust.patch" = "not wanted so far"
+"sheng-appsync-runtime.patch" = "zeus-appsync-runtime.patch does it, without a volume over SpringBoard.app"
 "zzzzzzzzzz-sheng-sigp-reinit-assert.patch" = "to be tested: CPU offline path"
 "sheng-edge-prime-cpu.patch" = "to be tested: could replace zeus-bind-enc (render threads on the prime core)"
 "sheng-cpu-sched-ccidx.patch" = "to be tested: needs sheng-edge-prime-cpu"

@@ -18,7 +18,13 @@ def patch(name, *pairs):
         s = s.replace(old, new, 1)
     os.remove(f'{O}/{name}'); open(f'{O}/{name}', 'w').write(s)
 # The address the firmware reports stays; only an invalid one or the chip maker's default (00:03:7f) is replaced by the board's.
-patch('mac.c', ('\t\tcomplete_all(&ar->scan.completed);\n\t\tbreak;\n\t}\n}\n',
+# zeus, as the module's own ath12k-fast-scan-no-11d.patch: the firmware's country (802.11d) scan stays off. Any scan asked for meanwhile started only
+# after it, with the driver's one thread waiting under its mutex: wpa_supplicant's requests timed out after 3 s and it quit. The country comes from
+# the access points' beacons instead (nw_mainline.c apply_country_from_scan, core.c below).
+patch('mac.c', ('\tif (ar->regdom_set_by_user)\n\t\tgoto fin;\n\n\tif (ar->vdev_id_11d_scan', '\tgoto fin;\n\n\tif (ar->vdev_id_11d_scan'),
+      ('\t\tif (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map)) {\n\t\t\treinit_completion(&ar->completed_11d_scan);',
+       '\t\tif (0) {\n\t\t\treinit_completion(&ar->completed_11d_scan);'),
+      ('\t\tcomplete_all(&ar->scan.completed);\n\t\tbreak;\n\t}\n}\n',
                 '\t\tcomplete_all(&ar->scan.completed);\n\t\tif (!list_empty(&ar->channel_update_queue))\n'
                 '\t\t\tqueue_work(ar->ab->workqueue, &ar->channel_update_work);\n\t\tbreak;\n\t}\n}\n'),
       ('\tdevice_get_mac_address(ab->dev, mac_addr);\n',
@@ -48,7 +54,14 @@ patch('pci.c', ('module_init(ath11k_pci_init);', 'int lx_init_ath11k_pci_init(vo
 # The vendor's choice of board data without a board-2.bin container: chips of the second foundry (bit 4 of the chip ID, cnss2) have their own.
 # zeus: and one for each board number (cnss2 cnss_get_bdf_file_name: bdwlan.e<id>, bdwlang.e<id>; the plain .elf for number 0xff). The board's
 # file reader (ZeusWifiStack.cpp) falls back to the plain one when the number has no file.
-patch('core.c', ('\tret = ath11k_core_fetch_board_data_api_1(ab, bd, ATH11K_DEFAULT_BOARD_FILE);',
+patch('core.c', ('static void ath11k_update_11d(struct work_struct *work)\n{', 'static void ath11k_update_11d(struct work_struct *work);\n'
+      '/* nw_mainline.c calls it by this name for either driver. */\nvoid ath12k_nw_apply_country(struct ieee80211_hw *hw, const u8 alpha2[2]);\n'
+      'void ath12k_nw_apply_country(struct ieee80211_hw *hw, const u8 alpha2[2])\n{\n\tstruct ath11k *ar = hw ? hw->priv : NULL;\n'
+      '\tstruct ath11k_base *ab;\n\n\tif (!ar || !ar->ab)\n\t\treturn;\n\tab = ar->ab;\n\tspin_lock_bh(&ab->base_lock);\n'
+      '\tif (ab->new_alpha2[0] == alpha2[0] && ab->new_alpha2[1] == alpha2[1]) {\n\t\tspin_unlock_bh(&ab->base_lock);\n\t\treturn;\n\t}\n'
+      '\tab->new_alpha2[0] = alpha2[0];\n\tab->new_alpha2[1] = alpha2[1];\n\tspin_unlock_bh(&ab->base_lock);\n'
+      '\tqueue_work(ab->workqueue, &ab->update_11d_work);\n}\n\nstatic void ath11k_update_11d(struct work_struct *work)\n{'),
+      ('\tret = ath11k_core_fetch_board_data_api_1(ab, bd, ATH11K_DEFAULT_BOARD_FILE);',
                  '\t{\n\t\tstatic char zeus_board[24];\n\t\tconst char *g = ab->qmi.target.chip_id & 0x10 ? "g" : "";\n'
                  '\t\tif (ab->qmi.target.board_id < 0xff)\n\t\t\tsnprintf(zeus_board, sizeof(zeus_board), "bdwlan%s.e%02x", g, ab->qmi.target.board_id);\n'
                  '\t\telse\n\t\t\tsnprintf(zeus_board, sizeof(zeus_board), "bdwlan%s.elf", g);\n'

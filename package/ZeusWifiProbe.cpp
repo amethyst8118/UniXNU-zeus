@@ -44,6 +44,8 @@
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" int pmap_valid_address(uint64_t physical);   // osfmk/arm/pmap.h: the kernel manages this page
+extern "C" bool zeus_gpu_start_over(void);   // ZeusGpuProbe.cpp
+extern "C" volatile int native_gpu_addon_stage;   // 1 and up: the add-on's files are on Data
 extern "C" int zeus_wifi_firmware_read(const char *name, uint8_t **data, size_t *size);   // ZeusWifiFirmware.c
 extern "C" void zeus_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes, unsigned mode);
 
@@ -834,6 +836,11 @@ bool firmwareBoot() {
 void wifiThread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zeus-wifi");
   IOSleep(gDelay * 1000);
+  // Not before the GPU start has ended (shared GCC votes and SMMU) and the add-on's files are in place (the chip's firmware); after two minutes
+  // go on anyway, as the fixed delay did.
+  unsigned waited = 0;
+  while ((!zeus_gpu_start_over() || native_gpu_addon_stage < 1) && waited < 120000) { IOSleep(100); waited += 100; }
+  LOG("%u s delay, then %u ms for the GPU start (%s) and the files (stage %d)", gDelay, waited, zeus_gpu_start_over() ? "over" : "NOT over", native_gpu_addon_stage);
   gcc = ml_io_map(kGcc, 0xa0000);
   parf = ml_io_map(kParf, 0x3000);
   phy = ml_io_map(kPhy, 0x2000);
@@ -862,7 +869,7 @@ extern "C" void sheng_wifi_probe(void) {
   unsigned mode = 0, value = 0;
   if (!PE_parse_boot_argn("zeus-wifi", &mode, sizeof(mode)) || !mode || gMode) return;
   gMode = mode;
-  if (mode >= 6) gDelay = 60;
+  if (mode >= 6) gDelay = 3;   // the wait for the GPU start does the rest
   if (PE_parse_boot_argn("zeus-wifi-delay", &value, sizeof(value)) && value <= 600) gDelay = value;
   thread_t thread = THREAD_NULL;
   if (kernel_thread_start(wifiThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

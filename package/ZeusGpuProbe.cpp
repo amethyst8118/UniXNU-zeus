@@ -1879,11 +1879,13 @@ void startDcvs() {
 }
 
 unsigned gMode, gDelayS = 90;
+volatile bool gStartOver;   // the GPU start has ended, well or not
 void probeThread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zeus-gpu-probe");
   startUstack();   // zeus-ustack=<pid> only
   IOSleep(gDelayS * 1000);
   run(gMode);
+  __atomic_store_n(&gStartOver, true, __ATOMIC_RELEASE);
   if (gMetalStage == 5) startDcvs();   // gpu-dcvs=1 governs; without it the thread only reads the temperatures
   // After a published accelerator: report Metal discovery every 30 s for 10 minutes.
   for (unsigned round = 1; gMetalStage == 5 && round <= 20; ++round) {
@@ -1893,6 +1895,9 @@ void probeThread(void *, wait_result_t) {
   thread_terminate(current_thread());
 }
 }
+
+// For ZeusWifiProbe.cpp: the Wi-Fi start changes GCC votes and SMMU streams that the GPU start changes too, neither with a lock, so it comes second.
+extern "C" bool zeus_gpu_start_over(void) {return !gMode || __atomic_load_n(&gStartOver, __ATOMIC_ACQUIRE);}
 
 extern "C" void sheng_gpu_power_probe(void) {
   PE_parse_boot_argn("gpu-power", &gMode, sizeof(gMode));

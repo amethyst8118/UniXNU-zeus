@@ -26,11 +26,11 @@ if 'arm64e-apple-ios27.0' in text:      # iOS 26.5.2 would refuse a program made
 subprocess.run([sys.executable, build, '--target', 'ios', '--jobs', '4'], check=True)
 for name in ('bin', 'etc/wifi', 'daemons'):
     (out / name).mkdir(parents=True, exist_ok=True)
-def sign(binary, identifier):
+def sign(binary, identifier, extra=None):
     subprocess.run(['xcrun', 'strip', '-S', '-x', binary], check=True)
     binary.chmod(0o755)
     entitlements = out / 'entitlements.plist'
-    entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
+    entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True, **(extra or {})}))
     subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', page_size, '--identifier', identifier,
                     '--entitlements', entitlements, binary], check=True)
     subprocess.run(['codesign', '--verify', '--strict', binary], check=True)
@@ -55,6 +55,24 @@ sign(ipawatch, 'org.unixnu.ipawatch')
 (out / 'daemons/org.unixnu.ipawatch.plist').write_bytes(plistlib.dumps({
     'Label': 'org.unixnu.ipawatch', 'ProgramArguments': ['/usr/libexec/unixnu-ipawatch'], 'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 30,
     'UserName': 'root', 'EnvironmentVariables': {'TMPDIR': '/private/var/tmp/'}, 'StandardErrorPath': '/private/var/log/unixnu-ipawatch.log'}))
+# SSH (userspace/ssh, built apart by build-zeus-ssh.sh): only with the owner's public key in ZEUS_SSH_KEY or ~/.zeus-ssh-key.pub. That key alone opens it, as root.
+ssh_key = Path(os.environ.get('ZEUS_SSH_KEY', Path.home() / '.zeus-ssh-key.pub'))
+ssh_build = Path(os.environ.get('ZEUS_SSH', Path.home() / 'zeus-next/ssh')) / 'ios'
+if ssh_key.is_file():
+    key = re.fullmatch(r'((?:ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]{40,200})(?: [^\n]*)?\n?', ssh_key.read_text())
+    if not key:
+        raise SystemExit(f'{ssh_key}: expected one ed25519 or ecdsa public key')
+    free = {'platform-application': True, 'com.apple.private.security.no-sandbox': True, 'com.apple.private.skip-library-validation': True}
+    logs = {'com.apple.diagnosticd.diagnostic': True, 'com.apple.private.logging.diagnostic': True, 'com.apple.private.logging.stream': True}
+    for name in ('unixnu-sshd', 'unixnu-dropbear', 'unixnu-sh', 'unixnu-toybox', 'unixnu-oslogstream'):
+        shutil.copy2(ssh_build / name, out / 'bin' / name)
+        sign(out / 'bin' / name, 'org.unixnu.' + name[7:], {**free, **(logs if name == 'unixnu-oslogstream' else {})})
+    (out / 'etc/wifi/ssh').mkdir()
+    (out / 'etc/wifi/ssh/authorized_keys').write_text(key[1] + '\n')
+    (out / 'daemons/org.unixnu.sshd.plist').write_bytes(plistlib.dumps({
+        'Label': 'org.unixnu.sshd', 'ProgramArguments': ['/usr/libexec/unixnu-sshd'], 'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 10,
+        'UserName': 'root', 'StandardErrorPath': '/private/var/log/unixnu-sshd.log', 'ProcessType': 'Interactive'}))
+print('SSH:', 'with the key of ' + str(ssh_key) if ssh_key.is_file() else 'none (no key file)')
 binary = out / 'bin/unixnu-wpa_supplicant'
 shutil.copy2(module / 'out/wpa-ios/bin/wpa_supplicant', binary)
 sign(binary, 'org.unixnu.wifi.supplicant')

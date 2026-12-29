@@ -122,13 +122,16 @@ def build(unixnu, os_root, output, pagesize=16384):
         shutil.copytree(Path(signing['cache']) / 'licenses', work / 'libexec/appsync-licenses')
 
         # Build unixnu-appinst CLI helper.
-        run('xcrun', 'clang', *flags, appsync_root / 'appinst.m', '-o', work / 'libexec/unixnu-appinst')
+        run('xcrun', 'clang', *flags, Path(__file__).resolve().parents[1] / 'userspace/unixnu-appinst.m', '-o', work / 'libexec/unixnu-appinst')
         entitlement_file = work / 'appinst-entitlements.plist'
         entitlement_file.write_bytes(plistlib.dumps({
             'application-identifier': 'org.unixnu.appinst',
             'platform-application': True,
-            'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices'],
-            'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd'],
+            # what mobile_installation_proxy of 23F84 has for installing
+            'com.apple.private.InstallCoordination.allowed': True, 'com.apple.usermanagerd.persona.fetch': True,
+            'com.apple.private.security.no-container': True,
+            'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices', 'InstallLocalProvisioned', 'Lookup'],
+            'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd', 'com.apple.installcoordinationd'],
         }))
         sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file, pagesize=pagesize)
 

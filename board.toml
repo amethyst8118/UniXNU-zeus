@@ -149,6 +149,10 @@ text_fixups = [
   "dyld_shared_cache_arm64e.03,27846c4,e0120034,97000014",
   # UIKitCore -[UIDictationController postNotificationName:userInfo:] (no UIKeyboardDictationAvailabilityDidChangeNotification)
   "dyld_shared_cache_arm64e.03,2a36734,40030037,c0160037",
+  # SpringBoardHome _SBHScreenTypeLookup (23F84 +0x1c1127960): always row 28, 375x812 points on a 2868-line iPhone (this model's own
+  # "Larger Text" zoom, with the Dynamic Island). At @2x no table row matches fb-size=750x1624 and the guess is an iPhone with a notch,
+  # which leaves UIKit without a status bar (red bar). Only right together with fb-size=750x1624 offline-legacy-unit-scale=2.
+  "dyld_shared_cache_arm64e.21,1bbf960,7f2303d5ff4304d1,80038052c0035fd6",
 ]
 
 [payload.runtime]

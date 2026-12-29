@@ -2008,6 +2008,11 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     snprintf(row, sizeof row, "#wifi step %d mark %u | look gdsc %x off %x pins %x | supplies %x | link %u ms %x/%x st %x | id %x | bar %x+%x mhi %x st %x ee %u",
              (int)w[0], w[35], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14]);
     at = put(out, at, cap, row, sizeof row);
+    if (w[17]) {
+      snprintf(row, sizeof row, "#wififw %u bytes soc %x smmu %x noc %x | phase %x ee %u state %u err %x %u ms | events %u msi %x reset %x", w[17], w[24], w[21], w[27],
+               w[18], w[19], w[20], w[25], w[26], w[30], w[28], w[29]);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // panel-hz (DisplayTimingProbe.cpp): what the panel runs at, and whether it holds; kept without the display log group.
   if (&native_zeus_panel && native_zeus_panel[0]) {

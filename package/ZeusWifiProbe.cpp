@@ -5,7 +5,10 @@
 //
 //   zeus-wifi=1  look only: GDSC, clocks and pins as the boot loader left them (the controller is read only when it is clocked).
 //   zeus-wifi=2  the six WLAN supplies, WLAN_EN, the PCIe0 controller and PHY, the link, and the endpoint's ID (expected 17cb:1103).
-//   zeus-wifi=3  also BAR0 and a look at the chip's MHI registers. The chip gets no firmware and no access to our memory.
+//   zeus-wifi=3  also BAR0 and a look at the chip's MHI registers. The chip gets no firmware and no access to our memory. (works: gpum97)
+//   zeus-wifi=4  its M2: the chip reset, its two SMMU streams, the PCIe NoC vote, the firmware through BHI and BHIe (MhiBoot.c), mission mode.
+//                Firmware: the phone's own amss20.bin (modem_a /image; chip major version 2), installed by the GPU add-on in
+//                /private/var/ngpu/firmware/qca6490 (ZeusWifiFirmware.c). amss.bin is the first chip version's and is never offered.
 // zeus-wifi-delay=<s> after the late probe, default 120: the home screen is up by then, so a stop is not mistaken for a boot problem.
 //
 // Supplies: the Tab S8 stopped when WLAN_EN rose with only smpe2 asked for, and ran on with all six (its v70, v77, v175a). They are asked for at
@@ -15,6 +18,8 @@
 #include <stddef.h>
 #include <string.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -31,15 +36,22 @@
 #include "QcomRpmh.c"
 #pragma clang diagnostic pop
 #include "Gts8WifiPcie.h"
+#include "MhiBoot.h"
+#include "SmmuBypass.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void thread_set_thread_name(thread_t, const char *);
+extern "C" int pmap_valid_address(uint64_t physical);   // osfmk/arm/pmap.h: the kernel manages this page
+extern "C" int zeus_wifi_firmware_read(const char *name, uint8_t **data, size_t *size);   // ZeusWifiFirmware.c
 
 #define LOG(fmt, ...) printf("zeus-wifi: " fmt "\n", ##__VA_ARGS__)
 
 // The '#wifi' row (BootLog.c). [0] step (enum Step; negative: the step that failed), [1] GDSC and [2] branch-off bits and [3] pins at the look,
 // [4] supplies taken (bit i: kRails[i]), [5] link training ms, [6]/[7] port debug, [8] link control/status, [9] endpoint vendor | device << 16,
 // [10] BAR0, [11] its size, [12] MHI version, [13] MHISTATUS, [14] BHI execution environment, [15] BHI status, [22] PCS_STATUS1 | polls << 16,
+// [16] firmware source (1 file), [17] its bytes, [18] MhiBoot phase | error << 8 | failed phase << 16, [19] execution environment and [20] MHI state
+// at the end, [21] SMMU slot | bank << 16 | 1 << 31, [24] SoC version, [25] BHI error, [26] ms from the doorbell to the end, [27] SN7 vote,
+// [28] MSI writes seen, [29] global reset before | after << 16, [30] events acknowledged,
 // [23] GDSC | branch-off bits << 8 after the clocks, [31] link speed | width << 4, [35] the step about to be done (see mark).
 extern "C" {volatile uint32_t zeus_wifi_stats[40];}
 
@@ -49,11 +61,11 @@ namespace chip = gts8_wifi_chip;
 
 enum Step : int {
   kLooked = 1, kRailsOn = 9, kWlanEnHigh = 10, kGdscOn = 11, kClocksOn = 12, kParfReady = 13, kPhyReady = 14, kPerstReleased = 15, kLinkUp = 16,
-  kEndpointId = 17, kBarAssigned = 18,
+  kEndpointId = 17, kBarAssigned = 18, kFirmwareFound = 20, kDmaReady = 21, kChipReset = 22, kSblStarted = 23, kContexts = 24, kMission = 25,
 };
 
 unsigned gMode, gDelay = 120, gGen = 2, gRetry = 2;
-vm_offset_t gcc, parf, phy, dbi, atu, cfg, bar, tlmmPin[7];
+vm_offset_t gcc, parf, phy, dbi, atu, cfg, bar, smmu, tlmmPin[7];
 uint32_t gBarBytes;
 void stage(int s) { zeus_wifi_stats[0] = uint32_t(s); }
 void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
@@ -434,6 +446,388 @@ bool assignBar() {
   return true;
 }
 
+// ---- M2: the chip's reset and the firmware download ----
+uint32_t gWindow = 0xffffffffu;
+uint32_t chipRead(uint32_t off) {
+  if (off < chip::kWindowStart) return rd(bar, off);
+  const uint32_t window = (off >> 19) & 0x3fu;
+  if (window != gWindow) { wr(bar, chip::kWindowReg, chip::kWindowEnable | window); (void)rd(bar, chip::kWindowReg); gWindow = window; }
+  return rd(bar, chip::kWindowStart + (off & chip::kWindowMask));
+}
+void chipWrite(uint32_t off, uint32_t value) {
+  if (off < chip::kWindowStart) { wr(bar, off, value); return; }
+  const uint32_t window = (off >> 19) & 0x3fu;
+  if (window != gWindow) { wr(bar, chip::kWindowReg, chip::kWindowEnable | window); (void)rd(bar, chip::kWindowReg); gWindow = window; }
+  wr(bar, chip::kWindowStart + (off & chip::kWindowMask), value);
+}
+// ath11k_pci_sw_reset(power_on = true) for WCN6855 (no fix_l1ss).
+void chipReset() {
+  gWindow = 0xffffffffu;
+  IOSleep(100);
+  uint32_t v = chipRead(chip::kLtssm);
+  for (unsigned i = 0; v != chip::kLtssmValue && i < 5; ++i) {
+    if (v == 0xffffffffu) IOSleep(5);
+    chipWrite(chip::kLtssm, chip::kLtssmValue);
+    v = chipRead(chip::kLtssm);
+  }
+  const uint32_t ltssm = v;
+  chipWrite(chip::kHotReset, chipRead(chip::kHotReset) | chip::kHotResetValue);
+  const uint32_t hot = chipRead(chip::kHotReset);
+  IOSleep(5);
+  chipWrite(chip::kIntClear, 0xffffffffu);
+  chipWrite(chip::kQfpromPwrCtrl, chipRead(chip::kQfpromPwrCtrl) & ~0x4u);
+  chipWrite(chip::kTxVecDb, 0); chipWrite(chip::kTxVecStatus, 0); chipWrite(chip::kRxVecDb, 0); chipWrite(chip::kRxVecStatus, 0);
+  const uint32_t cookie = chipRead(chip::kQ6Cookie), warm = chipRead(chip::kWarmEntry);
+  IOSleep(10);
+  chipWrite(chip::kWarmEntry, 0);   // keeps the Q6 off the warm boot path
+  IOSleep(10);
+  const uint32_t cause = chipRead(chip::kResetCause);   // read-clear
+  const uint32_t before = chipRead(chip::kGlobalReset);
+  chipWrite(chip::kGlobalReset, before | 1u);
+  IOSleep(10);
+  chipWrite(chip::kGlobalReset, before & ~1u);
+  IOSleep(10);
+  const uint32_t after = chipRead(chip::kGlobalReset);
+  zeus_wifi_stats[29] = (before & 0xffff) | after << 16;
+  gWindow = 0xffffffffu;   // the reset clears the window register
+  const uint32_t status = rd(bar, chip::kMhiStatus);
+  wr(bar, chip::kMhiCtrl, 2u);   // MHICTRL reset: clears a SYSERR left by the global reset
+  IOSleep(10);
+  zeus_wifi_stats[24] = chipRead(chip::kTcsrSocHwVersion);
+  LOG("chip: ltssm %x hot reset %x cookie %08x warm %08x cause %x global reset %08x -> %08x, MHISTATUS %08x -> %08x, SoC version %08x",
+      ltssm, hot, cookie, warm, cause, before, after, status, rd(bar, chip::kMhiStatus), zeus_wifi_stats[24]);
+}
+
+// The chip's boot loader takes addresses below 4 GiB only, and the Tab S8's TrustZone reset the board when it was offered memory above
+// 0x840000000. This piece is Android System RAM on zeus (/proc/iomem: free from bb000000 to d5c00000), "MTE Reserved" in our UEFI's map, so the
+// boot loader puts nothing there (the boot image is at a8000000-b8000000), and outside XNU's window. Refused when the kernel manages a page of
+// it or when its contents change during a second. Never given back. Write-combined: only aligned words are written or read through it.
+constexpr uint64_t kLowPa = 0xd0c00000;
+constexpr uint32_t kLowBytes = 80 * 1024 * 1024;
+static_assert(kLowPa + kLowBytes <= 0xd5c00000ull, "the low DRAM piece");
+struct Dma { uint8_t *va; uint64_t pa; size_t bytes; };
+uint8_t *gLow;
+uint32_t gLowUsed;
+uint32_t getWord(const uint8_t *at) { return *reinterpret_cast<const volatile uint32_t *>(at); }
+void putWord(uint8_t *at, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(at) = v; }
+uint64_t getWord64(const uint8_t *at) { return getWord(at) | uint64_t(getWord(at + 4)) << 32; }
+void putWord64(uint8_t *at, uint64_t v) { putWord(at, uint32_t(v)); putWord(at + 4, uint32_t(v >> 32)); }
+bool lowOpen() {
+  if (gLow) return true;
+  for (uint32_t at = 0; at < kLowBytes; at += 4096)
+    if (pmap_valid_address(kLowPa + at)) { LOG("dma: the kernel manages %llx: refused", (unsigned long long)(kLowPa + at)); return false; }
+  IODeviceMemory *memory = IODeviceMemory::withRange(kLowPa, kLowBytes);
+  IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;   // kept for good
+  if (!map) { LOG("dma: the low DRAM is not mapped"); return false; }
+  uint8_t *va = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+  uint64_t digest[2];
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t at = 0; at < kLowBytes; at += 64) h = (h ^ getWord(va + at)) * 0x100000001b3ull;
+    digest[pass] = h;
+    if (!pass) IOSleep(1000);
+  }
+  if (digest[0] != digest[1]) { LOG("dma: something writes to the low DRAM at %llx: refused", (unsigned long long)kLowPa); return false; }
+  // lines the firmware may have left in the caches must not land on it later
+  for (uint32_t at = 0; at < kLowBytes; at += 64) __asm__ volatile("dc civac, %0" ::"r"(va + at) : "memory");
+  barrier();
+  gLow = va;
+  return true;
+}
+bool dmaAlloc(Dma &d, size_t bytes) {
+  bytes = (bytes + 4095) & ~size_t(4095);
+  if (!lowOpen() || bytes > kLowBytes - gLowUsed) return false;
+  d.va = gLow + gLowUsed;
+  d.pa = kLowPa + gLowUsed;
+  d.bytes = bytes;
+  gLowUsed += uint32_t(bytes);
+  for (size_t at = 0; at < bytes; at += 4) putWord(d.va + at, 0);
+  return true;
+}
+void flush(const Dma &) { barrier(); }   // write-combined: nothing is in the caches
+
+uint32_t barRead(void *, uint32_t reg) { return rd(bar, reg); }
+void barWrite(void *, uint32_t reg, uint32_t value) { wr(bar, reg, value); }
+void put64(uint32_t low, uint64_t value) { wr(bar, low, uint32_t(value)); wr(bar, low + 4, uint32_t(value >> 32)); }
+
+// The device context arrays and rings (mhi_init_dev_ctxt, ath11k's qca6390 configuration): 128 channel contexts left disabled (the IPCR
+// channels 20/21 are M3), two event rings (control 32 elements, irq 1; data 256 elements, irq 2) and the primary command ring; then the
+// registers that point the device at them (mhi_init_mmio).
+constexpr uint32_t kCtxBytes = 44, kChannels = 128, kEvents = 2, kEl = 16;
+constexpr uint32_t kEvOff = kChannels * kCtxBytes, kCmdOff = kEvOff + kEvents * kCtxBytes;
+constexpr uint32_t kEvLen[kEvents] = {32 * kEl, 256 * kEl};
+void programContexts(Dma &c) {
+  uint8_t *va = c.va;
+  const uint64_t pa = c.pa;
+  auto w32 = [&](uint32_t at, uint32_t v) { putWord(va + at, v); };
+  auto w64 = [&](uint32_t at, uint64_t v) { putWord64(va + at, v); };
+  for (size_t at = 0; at < c.bytes; at += 4) putWord(va + at, 0);
+  uint32_t cur = (kCmdOff + kCtxBytes + 4095) & ~4095u;
+  uint64_t evBase[kEvents];
+  for (uint32_t i = 0; i < kEvents; ++i) {
+    evBase[i] = pa + cur;
+    const uint32_t at = kEvOff + i * kCtxBytes;
+    w32(at, i == 0 ? 0 : 1u << 16);   // interrupt moderation 0 / 1 ms
+    w32(at + 4, 1);                   // MHI_ER_TYPE_VALID
+    w32(at + 8, i + 1);               // MSI vector
+    w64(at + 12, evBase[i]);
+    w64(at + 20, kEvLen[i]);
+    w64(at + 28, evBase[i]);                       // read pointer
+    w64(at + 36, evBase[i] + kEvLen[i] - kEl);     // write pointer: the whole ring is free for the device
+    cur += kEvLen[i];
+  }
+  const uint64_t cmdBase = pa + cur;
+  w64(kCmdOff + 12, cmdBase);
+  w64(kCmdOff + 20, 8 * kEl);
+  w64(kCmdOff + 28, cmdBase);
+  w64(kCmdOff + 36, cmdBase);
+  flush(c);
+  put64(0x58, pa);              // CCABAP
+  put64(0x60, pa + kEvOff);     // ECABAP
+  put64(0x68, pa + kCmdOff);    // CRCBAP
+  put64(0x80, 0); put64(0x88, 0xffffffffull);   // control base and limit
+  put64(0x98, 0); put64(0xa0, 0xffffffffull);   // data base and limit
+  wr(bar, chip::kMhiCfg, (rd(bar, chip::kMhiCfg) & ~0xffff0000u) | (kEvents << 16));   // NER = 2, NHWER = 0
+  const uint32_t erdb = rd(bar, chip::kErdbOff);
+  if (erdb + 8 * kEvents <= gBarBytes)
+    for (uint32_t i = 0; i < kEvents; ++i) put64(erdb + 8 * i, evBase[i] + kEvLen[i] - kEl);
+}
+// The device's events (state and execution environment changes) are consumed by moving each ring's write pointer behind its read pointer.
+unsigned eventAck(Dma &c) {
+  const uint32_t erdb = rd(bar, chip::kErdbOff);
+  static uint64_t acked[kEvents];
+  unsigned moved = 0;
+  for (unsigned r = 0; r < kEvents; ++r) {
+    uint8_t *ctx = c.va + kEvOff + r * kCtxBytes;
+    const uint64_t base = getWord64(ctx + 12), len = getWord64(ctx + 20), rp = getWord64(ctx + 28);
+    if (rp == acked[r] || rp < base || rp >= base + len) continue;
+    acked[r] = rp;
+    const uint64_t wp = rp == base ? base + len - kEl : rp - kEl;
+    putWord64(ctx + 36, wp);
+    barrier();
+    if (erdb + 8 * kEvents <= gBarBytes) put64(erdb + 8 * r, wp);
+    ++moved;
+  }
+  return moved;
+}
+
+// Without ASPM during the download (ath11k_pci_aspm_disable), and MSI pointed at a sink page (polled: no interrupt route yet).
+void endpointLinkSetup(uint64_t sink) {
+  if (const uint8_t pcie = findCap(cfg, 0x10)) setClr(cfg, pcie + 0x10, 0, 3u);
+  if (const uint8_t msi = findCap(cfg, 0x05)) {
+    const uint32_t w = rd(cfg, msi);
+    const bool is64 = (w >> 16) & 0x80;
+    wr(cfg, msi + 4, uint32_t(sink));
+    if (is64) { wr(cfg, msi + 8, uint32_t(sink >> 32)); wr(cfg, msi + 0xc, 0); }
+    else wr(cfg, msi + 8, 0);
+    wr(cfg, msi, (w & 0xffffu) | ((((w >> 16) & ~0x70u) | 0x20u | 1u) << 16));   // 4 vectors, enabled
+  }
+}
+
+// One of the chip's streams passes through the apps SMMU to physical memory (SmmuBypass.h, qcom_smmu's bypass bank), on a bank that no other
+// device's stream uses: UFS refuses a bank shared with it when it sets itself up again. From the top down, as UFS and Linux do.
+const char *bypassStream(uint16_t stream, uint32_t *slotBank) {
+  struct smmu_io io = {reinterpret_cast<void *>(smmu), [](void *c, unsigned o) { return rd(reinterpret_cast<vm_offset_t>(c), o); },
+                       [](void *c, unsigned o, uint32_t v) { wr(reinterpret_cast<vm_offset_t>(c), o, v); }};
+  const char *error = "no bank";
+  for (unsigned down = 0; down < 8; ++down) {
+    struct smmu_plan plan = smmu_plan_bypass_at(&io, stream, kLowPa, kLowBytes, down, kStreamBase);
+    error = smmu_configure_bypass(&io, &plan, stream);
+    LOG("dma: SMMU stream %x: slot %u bank %u%s%s: %s", stream, plan.slot, plan.bank, plan.reuse ? " (reused)" : "",
+        plan.bank_ready ? " (bank ready)" : "", error ? error : "ok");
+    if (!error) { *slotBank = plan.slot | plan.bank << 16 | 0x80000000u; return nullptr; }
+    if (strcmp(error, "reserved context bank is not a bypass bank") && strcmp(error, "SMMU bypass bank readback")) return error;
+  }
+  return error;
+}
+// The PCIe NoC's bus clock manager (sm8450 interconnect: SN7 = qns_pcie_mem_noc), as the interconnect driver votes it.
+bool nocVote() {
+  uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+  const vm_offset_t dbw = ml_io_map(kCmdDb, kCmdDbSize), rsc = ml_io_map(kRsc, 0x10000);
+  QcomRpmhResource res;
+  int found = -1;
+  if (db && dbw && rsc) {
+    for (uint32_t i = 0; i < kCmdDbSize; i += 4) { const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4); }
+    found = qcom_cmd_db_find(db, kCmdDbSize, "SN7", &res);
+  }
+  if (db) IOFreeData(db, kCmdDbSize);
+  if (found) { LOG("noc: SN7 not in the command DB (%d)", found); return false; }
+  uint32_t vote = 0x400;
+  if (res.level_count >= 3 && (res.levels[0] | uint32_t(res.levels[1]) << 16) && res.levels[2]) {
+    const uint64_t unit = res.levels[0] | uint32_t(res.levels[1]) << 16, kBps = 2000000;
+    const uint64_t x = (((kBps * res.levels[2] + 15) / 16) * 1000 + unit - 1) / unit;
+    vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : uint32_t(x);
+  }
+  const QcomRscLayout l = qcom_rsc_layout(rd(rsc, 0));
+  const uint32_t base = 0xd00 + l.tcs_stride * kTcs, a = res.address, v = 1u << 30 | 1u << 29 | vote << 14 | vote;
+  if (!(rd(rsc, base + l.status) & 1u)) { LOG("noc: TCS %u is busy, nothing sent", kTcs); return false; }
+  QcomRpmhWrite writes[16];
+  const unsigned n = qcom_rpmh_active_request(&l, kTcs, &a, &v, 1, writes, 16);
+  for (unsigned i = 0; i < n; ++i) wr(rsc, 0xd00 + writes[i].offset, writes[i].value);
+  IOSleep(2);
+  const bool idle = rd(rsc, base + l.status) & 1u;
+  const unsigned m = qcom_rpmh_finish(&l, kTcs, writes, 16);
+  for (unsigned i = 0; i < m; ++i) wr(rsc, 0xd00 + writes[i].offset, writes[i].value);
+  zeus_wifi_stats[27] = vote | 0x80000000u;
+  LOG("noc: SN7 voted %u at %05x%s", vote, res.address, idle ? "" : " (TCS not idle)");
+  return idle;
+}
+// The chip's way to the low memory: both streams of the controller (0x1c00 the root port and what the PARF table does not know, 0x1c01 the chip;
+// the Tab S8 was reset at the chip's first read with only the second one mapped), then the NoC vote.
+bool dmaPath() {
+  mark("the chip's SMMU streams (0x1c01, 0x1c00)");
+  // No lock: UFS, touch and USB have set up their streams long before zeus-wifi-delay is over, and nothing else writes this SMMU later.
+  uint32_t chipSlot = 0, root = 0;
+  if (bypassStream(kEndpointStream, &chipSlot) || bypassStream(kStreamBase, &root)) return false;
+  zeus_wifi_stats[21] = chipSlot;
+  uint32_t table = 0;
+  unsigned at = 256;
+  for (unsigned i = 0; i < 256; ++i) if (const uint32_t v = rd(parf, kParfBdfToSid + 4 * i)) { table = v; at = i; }
+  LOG("dma: requester table entry %u = %08x, config %08x; SMMU GFSR %08x", at, table, rd(parf, kParfBdfToSidCfg), rd(smmu, 0x48));
+  mark("the PCIe NoC vote (SN7)");
+  return nocVote();
+}
+
+constexpr uint32_t kSegment = 512 * 1024, kSbl = 512 * 1024, kMaxSegments = 32;
+bool firmwareBoot() {
+  // 1. The chip's version, as ath11k reads it (TCSR SoC hardware version, major in bits 11:8), and its image.
+  const uint32_t version = chipRead(chip::kTcsrSocHwVersion), major = version >> 8 & 0xf;
+  zeus_wifi_stats[24] = version;
+  LOG("chip: SoC version %08x, major %u minor %u", version, major, version & 0xf);
+  if (version == 0xffffffffu || major != 2) { LOG("stop: amss20.bin is for major version 2"); stage(-kFirmwareFound); return false; }
+  const char *const name = "amss20.bin";
+  uint8_t *image = nullptr;
+  size_t length = 0;
+  int error = 0;
+  for (unsigned tries = 0; tries < 120; ++tries) {   // the add-on's files need the Data volume
+    if (!(error = zeus_wifi_firmware_read(name, &image, &length))) break;
+    IOSleep(500);
+  }
+  const uint32_t size = uint32_t(length);
+  zeus_wifi_stats[16] = error ? 0 : 1;
+  zeus_wifi_stats[17] = size;
+  if (error || size < 4096 || size > kMaxSegments * kSegment) {
+    LOG("stop: %s: error %d, %u bytes", name, error, size);
+    stage(-kFirmwareFound);
+    return false;
+  }
+  LOG("firmware: %s, %u bytes", name, size);
+  stage(kFirmwareFound);
+
+  // 2. DMA memory: the image in 512 KiB segments (the first is the secondary boot loader), the BHIe table, the contexts, the MSI sink.
+  static Dma seg[kMaxSegments], table, ctx, sink;
+  const uint32_t segments = (size + kSegment - 1) / kSegment;
+  for (uint32_t i = 0; i < segments; ++i)
+    if (!seg[i].va && !dmaAlloc(seg[i], kSegment)) { LOG("stop: no DMA memory for segment %u", i); stage(-kDmaReady); return false; }
+  if ((!table.va && !dmaAlloc(table, 4096)) || (!ctx.va && !dmaAlloc(ctx, 32 * 1024)) || (!sink.va && !dmaAlloc(sink, 4096))) {
+    LOG("stop: no DMA memory for the table, contexts or sink");
+    stage(-kDmaReady);
+    return false;
+  }
+  uint64_t addresses[kMaxSegments];
+  for (uint32_t i = 0; i < segments; ++i) {
+    const uint32_t bytes = size - i * kSegment < kSegment ? size - i * kSegment : kSegment;
+    const uint8_t *from = image + uint64_t(i) * kSegment;
+    uint32_t wrong = 0;
+    for (uint32_t at = 0; at < bytes; at += 4) {
+      uint32_t w = 0;
+      memcpy(&w, from + at, bytes - at < 4 ? bytes - at : 4);
+      putWord(seg[i].va + at, w);
+    }
+    flush(seg[i]);
+    for (uint32_t at = 0; at < bytes; at += 4) {
+      uint32_t w = 0;
+      memcpy(&w, from + at, bytes - at < 4 ? bytes - at : 4);
+      wrong += getWord(seg[i].va + at) != w;
+    }
+    if (wrong) { LOG("stop: segment %u: %u words do not read back", i, wrong); stage(-kDmaReady); return false; }
+    addresses[i] = seg[i].pa;
+  }
+  static MhiBhieEntry list[kMaxSegments];
+  const uint32_t entries = mhi_bhie_table(list, kMaxSegments, addresses, size, kSegment);
+  static_assert(sizeof list <= 4096 && sizeof(MhiBhieEntry) % 4 == 0, "the BHIe table");
+  for (uint32_t at = 0; at < entries * sizeof(MhiBhieEntry); at += 4) {
+    uint32_t w;
+    memcpy(&w, reinterpret_cast<const uint8_t *>(list) + at, 4);
+    putWord(table.va + at, w);
+  }
+  flush(table);
+  if (!entries) { LOG("stop: BHIe table"); stage(-kDmaReady); return false; }
+
+  IOFreeData(image, length);
+  if (!dmaPath()) { stage(-kDmaReady); return false; }
+  stage(kDmaReady);
+
+  // 4. The chip's reset, then ASPM off and MSI to the sink.
+  mark("the chip's own reset through BAR0");
+  chipReset();
+  mark("ASPM off, interrupts to a spare page, the MHI contexts");
+  endpointLinkSetup(sink.pa);
+  stage(kChipReset);
+
+  // 5. BHI (secondary boot loader), READY, contexts, M0, BHIe (full image), mission mode. Each phase has 20 s (MHI_TIMEOUT_DEFAULT_MS).
+  MhiBoot boot = {};
+  const MhiIo mio = {barRead, barWrite, nullptr, gBarBytes < 0x100000 ? gBarBytes : 0x100000u};   // MhiBoot takes at most 1 MiB
+  if (mhi_boot_open(&boot, &mio)) { LOG("stop: MHI register layout (bhi %x bhie %x)", boot.bhi, boot.bhie); stage(-kSblStarted); return false; }
+  programContexts(ctx);
+  mark("the boot loader's address to the chip: it reads our memory for the first time");
+  uint32_t phase = mhi_boot_begin(&boot, 0, seg[0].pa, kSbl < size ? kSbl : size, table.pa, entries * uint32_t(sizeof(MhiBhieEntry)), 0x5eed);
+  const uint64_t t0 = nowMs();
+  LOG("mhi: boot loader offered (%u bytes at %llx), phase %u ee %u state %u", kSbl < size ? kSbl : size, (unsigned long long)seg[0].pa,
+      phase, boot.ee, boot.state);
+  stage(kSblStarted);
+  uint32_t last = phase;
+  uint64_t since = nowMs();
+  unsigned acked = 0;
+  unsigned linkAway = 0;
+  while (phase != MhiDone && phase != MhiFailed) {
+    // The boot loader may take the link down while it starts. The root port's own register says so; a read of the chip is then an error on
+    // the NoC, so the chip is left alone until the link is in L0, L0s or L1 (0x11-0x14) again.
+    const uint32_t ltssm = rd(dbi, kPortDebug0) & 0x3f;
+    if (ltssm < 0x11 || ltssm > 0x14) {
+      if (!linkAway++) LOG("mhi: the link left L0 (LTSSM %02x) in phase %u after %llu ms", ltssm, phase, (unsigned long long)(nowMs() - t0));
+      if (nowMs() - since > 20000) { LOG("stop: the link did not come back (LTSSM %02x)", ltssm); stage(-kMission); return false; }
+      IOSleep(2);
+      continue;
+    }
+    if (phase == MhiNeedContexts) {
+      programContexts(ctx);   // the boot loader resets the MHI registers when it starts: the contexts go in again at READY
+      stage(kContexts);
+      phase = mhi_boot_contexts_done(&boot);
+    } else {
+      phase = mhi_boot_step(&boot);
+    }
+    if (phase != MhiNeedContexts && phase != MhiDone && phase != MhiFailed) acked += eventAck(ctx);
+    zeus_wifi_stats[18] = boot.phase | boot.error << 8 | boot.failed_phase << 16;
+    zeus_wifi_stats[19] = boot.ee;
+    zeus_wifi_stats[20] = boot.state;
+    zeus_wifi_stats[30] = acked;
+    if (phase != last) {
+      LOG("mhi: phase %u -> %u (ee %u state %u, %llu ms)", last, phase, boot.ee, boot.state, (unsigned long long)(nowMs() - t0));
+      last = phase;
+      since = nowMs();
+    } else if (nowMs() - since > 20000) {
+      phase = mhi_boot_timeout(&boot);
+      last = phase;
+    }
+    IOSleep(2);
+  }
+  {
+    zeus_wifi_stats[28] = getWord(sink.va);
+  }
+  zeus_wifi_stats[26] = uint32_t(nowMs() - t0);
+  zeus_wifi_stats[19] = mhi_boot_ee(&boot);
+  zeus_wifi_stats[20] = mhi_boot_state(&boot);
+  zeus_wifi_stats[25] = boot.errcode ? boot.errcode : rd(bar, boot.bhi + MHI_BHI_ERRCODE);
+  LOG("mhi: %s after %u ms: phase %u error %u (in phase %u) ee %u state %u, BHI status %08x error %08x, BHIe status %08x, MHISTATUS %08x, "
+      "%u events, MSI sink %08x", phase == MhiDone ? "MISSION MODE" : "FAILED", zeus_wifi_stats[26], boot.phase, boot.error, boot.failed_phase,
+      zeus_wifi_stats[19], zeus_wifi_stats[20], rd(bar, boot.bhi + MHI_BHI_STATUS), zeus_wifi_stats[25], rd(bar, boot.bhie + MHI_BHIE_TXVECSTATUS),
+      rd(bar, chip::kMhiStatus), acked, zeus_wifi_stats[28]);
+  if (phase != MhiDone) { stage(-kMission); return false; }
+  stage(kMission);
+  return true;
+}
+
 void wifiThread(void *, wait_result_t) {
   thread_set_thread_name(current_thread(), "zeus-wifi");
   IOSleep(gDelay * 1000);
@@ -443,13 +837,14 @@ void wifiThread(void *, wait_result_t) {
   dbi = ml_io_map(kDbi, 0x1000);
   atu = ml_io_map(kAtu, 0x1000);
   cfg = ml_io_map(kConfig, 0x1000);
-  bool mapped = gcc && parf && phy && dbi && atu && cfg;
+  smmu = ml_io_map(kSmmu, 0xd0000);
+  bool mapped = gcc && parf && phy && dbi && atu && cfg && smmu;
   for (unsigned i = 0; i < 7; ++i) { tlmmPin[i] = ml_io_map(kTlmm + kPins[i] * 0x1000ull, 0x1000); mapped = mapped && tlmmPin[i]; }
   if (!mapped) { LOG("stop: registers not mapped"); stage(-kLooked); thread_terminate(current_thread()); }
   LOG("start (zeus-wifi=%u, Gen%u target, %u link attempts)", gMode, gGen, gRetry);
   look();
   stage(kLooked);
-  if (gMode >= 2 && powerAndLink() && gMode >= 3) assignBar();
+  if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) firmwareBoot();
   LOG("done at step %d", int(zeus_wifi_stats[0]));
   thread_terminate(current_thread());
 }

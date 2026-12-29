@@ -410,6 +410,8 @@ compile_cpp(ROOT / 'kits/sheng/ZeusTouchProbe.cpp', OUT / 'ZeusTouchProbe.o')
 compile_cpp(ROOT / 'kits/sheng/ZeusButtonProbe.cpp', OUT / 'ZeusButtonProbe.o')
 # zeus Wi-Fi power and PCIe link (Tab S8 port): sheng_wifi_probe, staged by zeus-wifi=<n>, default off.
 compile_cpp(ROOT / 'kits/sheng/ZeusWifiProbe.cpp', OUT / 'ZeusWifiProbe.o')
+compile_c(ROOT / 'kits/sheng/MhiBoot.c', OUT / 'MhiBoot.o')
+compile_c(ROOT / 'kits/sheng/ZeusWifiFirmware.c', OUT / 'ZeusWifiFirmware.o', recipe='bsd/DEVELOPMENT/dlil.o.json', extra=['-Wno-unknown-warning-option'])
 # GPU memory pool outside the kernel's window (sheng GpuMemoryPool, zeus allow-list): sheng_gpu_pool_probe.
 compile_cpp(ROOT / 'kits/sheng/GpuMemoryPool.cpp', OUT / 'GpuMemoryPool.o')
 # zeus GPU power probe (sheng GpuPowerProbe, SM8450 facts): sheng_gpu_power_probe, staged by gpu-power=<n>, default off.
@@ -603,7 +605,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'LegacyDisplaySupport27.o', gop_late, OUT / 'ZeusDisplayStubs.o', OUT / 'KeyStoreProbe.o', keyevents_late,
      OUT / 'CpuFreqProbe.o', OUT / 'DisplayTimingProbe.o', OUT / 'ZeusUsbEth.o', OUT / 'ZeusTouchProbe.o',
      OUT / 'ZeusButtonProbe.o', hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
-     OUT / 'GpuMemoryPool.o', OUT / 'ZeusWifiProbe.o', OUT / 'ZeusGpuProbe.o', OUT / 'ZeusGpuFirmware.o'])
+     OUT / 'GpuMemoryPool.o', OUT / 'ZeusWifiProbe.o', OUT / 'MhiBoot.o', OUT / 'ZeusWifiFirmware.o', OUT / 'ZeusGpuProbe.o', OUT / 'ZeusGpuFirmware.o'])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', source, ABI_PATH, keystore_source]

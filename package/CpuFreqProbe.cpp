@@ -53,6 +53,7 @@
 #include <mach/mach_time.h>
 
 extern "C" {
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));   // GopFramebuffer: 1 while the panel is off
 char native_cpufreq_row[120];
 volatile uint32_t native_cpufreq_stage;
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
@@ -252,7 +253,8 @@ void governorThread(void *, wait_result_t) {
     uint32_t full[3] = {}, late[3] = {};
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     for (;;) {
-        IOSleep(16);
+        // Nothing is drawn or touched with the panel off: 20 looks a second instead of 60.
+        IOSleep(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) ? 50 : 16);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;

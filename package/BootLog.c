@@ -3065,9 +3065,7 @@ static void writer(void *arg, wait_result_t result) {
       if (took > 4 * f) ++rounds_slow;
     }
     log_round_began = 0;
-    for (uint32_t slept = 0; slept < period_ms; slept += 2) {
-      IOSleep(2);
-    }
+    IOSleep(period_ms);   // once: a loop of 2 ms sleeps here (a leftover of 9467365) woke a core 500 times a second for the whole session
   }
 }
 

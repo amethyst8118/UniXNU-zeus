@@ -1,0 +1,19 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index e908a71..f951fb9 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -11212,6 +11212,14 @@ unionread:
+ 	    (user_ssize_t)bufsize != uio_resid(auio)) {
+ 		*eofflag = 0;
+ 	}
++	/*
++	 * zeus: the same for the add-on's programs over /usr/libexec. The daemons there find their data files (gamed its Core Data
++	 * model, dasd its models) by listing their own directory, which showed only the add-on's few programs.
++	 */
++	if (*eofflag && (vp->v_mount->mnt_flag & MNT_UNION) && (user_ssize_t)bufsize != uio_resid(auio) &&
++	    strncmp(vp->v_mount->mnt_vfsstat.f_mntonname, "/usr/libexec", MAXPATHLEN) == 0) {
++		*eofflag = 0;
++	}
+ #endif /* CONFIG_UNION_MOUNTS */
+ 
+ 	vnode_put(vp);

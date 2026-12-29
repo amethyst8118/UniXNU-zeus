@@ -368,7 +368,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_txbatch, CTLTYPE_INT | CTLFLAG_RW | CTLFL
  * (kern.zeus_prime_cpu; the owner's choice on gpum109: smoother, warmer), with the Metal encoder thread not bound (board.toml has no
  * zeus-bind-enc). zeus-wifi-irq=1: the Wi-Fi worker sleeps until an interrupt (gpum110). sched_rt_avoid_cpu0=0: that part of marble-edge-prime-cpu.patch stays off.
  */
-char PE_builtin_boot_args[] = "armcpu-psci-idle=3 edge-prime-cpu=7 sched_rt_avoid_cpu0=0 zeus-wifi-irq=1";
+char PE_builtin_boot_args[] = "armcpu-psci-idle=5 edge-prime-cpu=7 sched_rt_avoid_cpu0=0 zeus-wifi-irq=1";
 
 /* One switch of a running phone, within its range: kern.zeus_* (root). */
 extern int marble_edge_prime_cpu, zeus_prime_default_ok, zeus_bind_enc_value, zeus_gpu_touch, zeus_wifi_irq, zeus_touch_irq;
@@ -1651,8 +1651,8 @@ static uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max)
  *  - Big transfers: up to UA_XFER bytes of the message buffer in one bulk IN TRB from its own 64 KiB contiguous
  *    buffer (two memcpy from the ring, no per-byte loop). High speed moves 32 KiB in about 1 ms, so even a 2 ms
  *    poll is far above any log rate; a transfer of a multiple of 512 bytes is cut one byte short (no ZLP needed).
- *  - Adaptive polling with timer leeway (coalesced wakeups): 2 ms while a transfer is in flight or for 100 ms
- *    after any controller event, 10 ms while the port is open and idle, 25 ms while nobody has it open.
+ *  - Adaptive polling with timer leeway (coalesced wakeups): 2 ms while a transfer is in flight (for a second) or for 100 ms
+ *    after any controller event, 10 ms while the port is open and idle, 25 ms while nobody has it open, 100 ms after 10 s without events.
  *  - Lossless across reconnects: ua_acked is the end of the last transfer the host acknowledged. A bus reset,
  *    disconnect, port close or the 3 s stuck watchdog (End Transfer, ForceRM) resumes from there on the next open,
  *    so at most the unacknowledged transfer is sent twice and nothing is skipped. The first open replays the ring.
@@ -1847,12 +1847,17 @@ ua_thread(void *arg __unused, wait_result_t wr __unused)
 			printf("SWEET USB: acm open %d bytes %llu xfers %llu lost %llu opens %llu stuck %llu resets %llu\n",
 			    open, ua_bytes, ua_xfers, ua_lost, ua_opens, ua_stuck_count, ud_resets);
 		}
-		if (count || busy || now - last_event < 100) {
+		/* A pulled cable gives no event while the port is open: the transfer stays busy for ever. So a busy transfer is only
+		 * polled fast for a second, and after 10 s without any event a poll every 100 ms is enough to see a host come back. */
+		uint64_t still = now - last_event;
+		if (count || still < 100 || (busy && still < 1000)) {
 			ua_sleep(2, 1);
-		} else if (open) {
+		} else if (open && !busy) {
 			ua_sleep(10, 5);
-		} else {
+		} else if (still < 10000) {
 			ua_sleep(25, 15);
+		} else {
+			ua_sleep(100, 50);
 		}
 	}
 }

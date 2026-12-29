@@ -22,6 +22,7 @@ extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t siz
 extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 
 extern "C" {
+extern int zeus_panic_off_poll(void);   // BootLog.c: switches the phone off a minute after a panic
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));   // GopFramebuffer: 1 while the panel is off
 // The '#touch' rows of the boot log (ZeusTouchProbe.cpp). Row 1 is free once the touch report thread runs; this probe rewrites it
 // every second, so the touch probe clearing its one-time rows does not lose it.
@@ -201,6 +202,7 @@ void buttonsThread(void *, wait_result_t) {
       if (sink) {sink(gSinkContext, report); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
     }
     if (changed || polls % 50 == 0) {publishRow(); publishDiag();}
+    if (polls % 50 == 0) zeus_panic_off_poll();
     IOSleep(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) ? 40 : 20);   // a quick press lasts 63 ms
   }
 }

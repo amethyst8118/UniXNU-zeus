@@ -2871,6 +2871,32 @@ static size_t diag_msg_lines(char *out, size_t at, size_t cap) {
 // The round watch: a thread that looks at the writer every 5 s. A round running for more than 10 s is reported to the kernel message
 // buffer with its step (once per step, then every 30 s while it stays there), so a writer that never comes back still says where it
 // is: in the message stream the next round or the panic flush writes, and in the panic flush's own [boot_log] line.
+// zeus: the panic screen stops only the core that panicked, with interrupts masked, where a pending interrupt makes its WFI return at
+// once; the other cores go on. gpum114 ran that way for 20 minutes, half dead, to 95 C and a 58 C battery. So once a panic text is there,
+// the phone is switched off after panic-off=<seconds> (60, 0 = stay on): time to read the screen and for the writer's next rounds, which
+// carry the text. Called from several threads, because a sleep whose timer is on the stopped core never ends. Returns 1 once a panic was seen.
+int zeus_panic_off_poll(void) {
+  static volatile uint64_t deadline;   // log ticks; 0 = no panic seen, 1 = stay on
+  if (!&boot_progress_panic_text || !*(volatile char *)boot_progress_panic_text) return 0;
+  const uint64_t now = log_ticks(), due = deadline;
+  if (!due) {
+    uint32_t seconds = 60;
+    PE_parse_boot_argn("panic-off", &seconds, sizeof seconds);
+    if (seconds > 3600) seconds = 3600;
+    uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
+    deadline = seconds ? now + seconds * f : 1;
+    printf("zeus: panic seen, power off in %u s (0 = stay on)\n", seconds);
+    return 1;
+  }
+  if (due == 1 || now < due) return 1;
+  deadline = 1;   // one try; a firmware that refuses leaves the panic on the screen as before
+  register uint64_t x0 __asm__("x0") = 0x84000008ull;   // PSCI SYSTEM_OFF, what Linux on this phone uses
+  __asm__ volatile("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                   "x16", "x17", "memory");
+  printf("zeus: PSCI SYSTEM_OFF returned %llx\n", (unsigned long long)x0);
+  return 1;
+}
+
 static volatile uint32_t round_watch_reports;
 static void round_watch(void *arg, wait_result_t result) {
   (void)arg; (void)result;
@@ -2880,6 +2906,7 @@ static void round_watch(void *arg, wait_result_t result) {
   uint64_t reported_at = 0;
   while (!boot_log_panicked && boot_log_state == 2) {
     IOSleep(5000);
+    zeus_panic_off_poll();
     const uint64_t began = log_round_began, now = log_ticks();
     if (!began || now - began < 10 * f) {reported = NULL; continue;}
     const char *where = log_where;
@@ -3065,6 +3092,7 @@ static void writer(void *arg, wait_result_t result) {
       if (took > 4 * f) ++rounds_slow;
     }
     log_round_began = 0;
+    zeus_panic_off_poll();
     IOSleep(period_ms);   // once: a loop of 2 ms sleeps here (a leftover of 9467365) woke a core 500 times a second for the whole session
   }
 }

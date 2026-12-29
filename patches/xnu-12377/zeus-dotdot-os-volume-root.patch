@@ -1,0 +1,35 @@
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index b8cf563..8b12fb5 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1650,6 +1650,30 @@ dirloop:
+ 				error = ENOTCAPABLE;
+ 				goto bad;
+ 			}
++			if (dp->v_mount->mnt_vnodecovered == NULLVP) {
++				/*
++				 * zeus: SystemOS is union-mounted over "/", so rootvnode is the union's root and the OS volume's own root is
++				 * neither rootvnode nor mounted on anything. A second ".." from a directory only the OS volume has (/private/../..)
++				 * gets here, and vnode_getwithref(NULL) panicked. ".." of "/" is "/": go on at the caller's root, where the check
++				 * above stops.
++				 */
++				if (ndp->ni_flag & NAMEI_RESOLVE_BENEATH) {
++					error = ENOTCAPABLE;
++					goto bad;
++				}
++				tdp = dp;
++				dp = ndp->ni_rootdir ? ndp->ni_rootdir : rootvnode;
++				if (vnode_getwithref(dp)) {
++					vnode_put(tdp);
++					dp = NULLVP;
++					error = ENOENT;
++					goto bad;
++				}
++				vnode_put(tdp);
++				ndp->ni_dvp = dp;
++				dp_authorized = 0;
++				continue;
++			}
+ 			tdp = dp;
+ 			dp = tdp->v_mount->mnt_vnodecovered;
+ 

@@ -22,6 +22,8 @@ zeus-launchd-cache-overlay.patch
 zeus-staged-union.patch
 # Listing /usr/libexec shows the OS files under the add-on's programs too.
 zeus-libexec-union-readdir.patch
+# ".." from the OS volume's own root, which the SystemOS union covers, panicked.
+zeus-dotdot-os-volume-root.patch
 # Apps that Apple has not signed (appsync=1): trust their code when it is loaded; installd with UniXNU's adapter.
 sheng-appsync-user-trust.patch
 zeus-appsync-runtime.patch

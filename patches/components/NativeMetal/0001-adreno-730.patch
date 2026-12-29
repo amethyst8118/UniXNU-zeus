@@ -1,5 +1,5 @@
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index 5bea694..80f2030 100644
+index 5bea694..f44f90d 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 @@ -12,6 +12,7 @@
@@ -10,11 +10,229 @@ index 5bea694..80f2030 100644
  #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
  #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
  #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
+@@ -145,6 +146,11 @@ typedef struct NmAirFuncConstValue {
+     uint8_t  data[32];
+ } NmAirFuncConstValue;
+ 
++/* Parsed directory of one MTLB: function names, bitcode ranges and content digests. Create it once per
++ * metallib buffer; it is immutable and may be used from any thread. The buffer must outlive every call
++ * that receives the index. */
++typedef struct NmAirMtlbIndex NmAirMtlbIndex;
++
+ typedef struct NmAirLinkedFunction {
+     /* Symbol referenced by caller (e.g. "custom_blend" or "custom_blend.MTL_VISIBLE_FN_REF"). */
+     const char    *symbol_name;
+@@ -159,6 +165,8 @@ typedef struct NmAirLinkedFunction {
+     /* Optional per-linked-function Metal function constants (zero-init safe). */
+     const NmAirFuncConstValue *func_constants;
+     uint32_t                   func_constant_count;
++    /* Optional index of metallib_bytes; ignored unless it was created from that exact buffer. */
++    const NmAirMtlbIndex      *metallib_index;
+ } NmAirLinkedFunction;
+ 
+ typedef struct NmAirVisibleFunctionTable {
+@@ -226,6 +234,9 @@ typedef struct NmAirCompileRequest {
+     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
+     uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
+     uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
++
++    /* Optional index of metallib_bytes; ignored unless it was created from that exact buffer. */
++    const NmAirMtlbIndex            *metallib_index;
+ } NmAirCompileRequest;
+ 
+ /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
+@@ -482,6 +493,15 @@ void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
+ 
+ /* Fast metadata-only query of a function's !air.function_constants (index, name, encoded scalar/vector
+  * type via NM_AIR_FC_MAKE_TYPE, required). Accepts MTLB/FAT-MTLB or raw/wrapped AIR bitcode. */
++/* Returns NULL when the buffer holds no readable MTLB. */
++NmAirMtlbIndex *nm_air_mtlb_index_create(const uint8_t *metallib_bytes, size_t metallib_size);
++void nm_air_mtlb_index_destroy(NmAirMtlbIndex *index);
++
++/* As nm_air_metallib_list_function_constants, without parsing the MTLB again. */
++NmAirStatus nm_air_mtlb_index_list_function_constants(const NmAirMtlbIndex *index,
++                                                      const char *function_name,
++                                                      NmAirFuncConstInfo **out_fcs,
++                                                      uint32_t *out_count);
+ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
+                                                     size_t metallib_size,
+                                                     const char *function_name,
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index dd5eaad..2c5b10d 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "air_to_nir/air_cache_cabi.h"
+ #include "air_to_nir/mtlb_parser.hpp"
++#include "mtlb_index.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -175,63 +176,30 @@ bool append_canon_fcs(std::vector<uint8_t> &buf,
+     return true;
+ }
+ 
+-// Content hash of one MTLB function entry: the HASH tag when the archive carries one, else SHA-256 of
+-// the bitcode.
+-void mtlb_entry_fast_hash(const nm::air::MtlbFunctionEntry &fe, uint8_t out_hash[32]) {
+-    bool has_hdr_hash = false;
+-    for (size_t i = 0; i < 32u; ++i) {
+-        if (fe.sha256[i] != 0u) {
+-            has_hdr_hash = true;
+-            break;
+-        }
+-    }
+-    if (has_hdr_hash) {
+-        std::memcpy(out_hash, fe.sha256, 32u);
+-    } else if (fe.bitcode_ptr && fe.bitcode_size > 0) {
+-        nm::air::sha256_bytes(fe.bitcode_ptr, fe.bitcode_size, out_hash);
+-    } else {
+-        std::memset(out_hash, 0, 32u);
+-    }
+-}
+-
+ void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::string &out_entry) {
+     std::memset(out_hash, 0, 32);
+     std::string sym = lf.symbol_name ? lf.symbol_name : "";
+     out_entry = strip_vis_suffix((lf.entry_name && lf.entry_name[0]) ? std::string(lf.entry_name) : sym);
+     if (lf.metallib_bytes && lf.metallib_size > 0) {
+-        nm::air::MtlbArchive arc;
+-        std::string err;
+-        if (nm::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, arc, err)) {
+-            const nm::air::MtlbFunctionEntry *fe = out_entry.empty() ? nullptr : arc.find_function(out_entry);
+-            if (!fe && arc.functions.size() == 1) {
+-                fe = &arc.functions[0];
++        std::unique_ptr<NmAirMtlbIndex> owned;
++        const NmAirMtlbIndex *idx =
++            nm::air::resolve_mtlb_index(lf.metallib_index, lf.metallib_bytes, lf.metallib_size, owned);
++        if (idx) {
++            const nm::air::MtlbFunctionEntry *fe = out_entry.empty() ? nullptr : idx->find(out_entry);
++            if (!fe && idx->arc.functions.size() == 1) {
++                fe = &idx->arc.functions[0];
+                 out_entry = fe->name;
+             }
+             if (fe && fe->has_bitcode && fe->bitcode_ptr && fe->bitcode_size > 0) {
+-                if (arc.functions.size() <= 1u) {
+-                    nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, out_hash);
++                uint8_t primary_hash[32]{};
++                nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, primary_hash);
++                if (idx->arc.functions.size() <= 1u) {
++                    std::memcpy(out_hash, primary_hash, 32u);
+                     return;
+                 }
+                 // nm_air_compile may resolve the linked function's own [[visible]] references against
+                 // the other functions of this MTLB, so they are part of its identity.
+-                uint8_t primary_hash[32]{};
+-                nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, primary_hash);
+-                std::map<std::string, std::array<uint8_t, 32>> sibs;
+-                for (const auto &sfe : arc.functions) {
+-                    if (&sfe == fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) continue;
+-                    std::array<uint8_t, 32> sh{};
+-                    mtlb_entry_fast_hash(sfe, sh.data());
+-                    sibs[strip_vis_suffix(sfe.name)] = sh;
+-                }
+-                std::vector<uint8_t> hbuf;
+-                hbuf.reserve(64u + sibs.size() * 48u);
+-                put_bytes(hbuf, primary_hash, 32u);
+-                put_u32(hbuf, static_cast<uint32_t>(sibs.size()));
+-                for (const auto &[sn, sh] : sibs) {
+-                    put_lstr(hbuf, sn);
+-                    put_bytes(hbuf, sh.data(), 32u);
+-                }
+-                nm::air::sha256_bytes(hbuf.data(), hbuf.size(), out_hash);
++                nm::air::sha256_bytes_two_part(primary_hash, 32u, idx->digest, 32u, out_hash);
+                 return;
+             }
+         }
+@@ -519,15 +487,16 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     std::string target_fn = req->function_name ? req->function_name : "";
+     uint8_t payload_hash[32]{};
+     bool is_standalone_stitch = false;
+-    nm::air::MtlbArchive primary_arc;
++    std::unique_ptr<NmAirMtlbIndex> owned_index;
++    const NmAirMtlbIndex *primary_idx = nullptr;
+     const nm::air::MtlbFunctionEntry *primary_fe = nullptr;
+     if (req->metallib_bytes && req->metallib_size > 0) {
+-        std::string err;
+-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, primary_arc, err)) {
+-            return NM_AIR_ERR_INVALID_MTLB;
+-        }
++        primary_idx = nm::air::resolve_mtlb_index(req->metallib_index, req->metallib_bytes, req->metallib_size,
++                                                  owned_index);
++        if (!primary_idx) return NM_AIR_ERR_INVALID_MTLB;
++        const nm::air::MtlbArchive &primary_arc = primary_idx->arc;
+         const nm::air::MtlbFunctionEntry *fe = nullptr;
+-        if (!target_fn.empty()) fe = primary_arc.find_function(target_fn);
++        if (!target_fn.empty()) fe = primary_idx->find(target_fn);
+         else if (primary_arc.functions.size() == 1) {
+             fe = &primary_arc.functions[0];
+             target_fn = fe->name;
+@@ -754,26 +723,39 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+         }
+     }
+ 
+-    // The other functions of the caller's MTLB (excluding itself and any symbol explicitly provided by
+-    // req->linked_functions / req->stitched_functions) can be resolved as [[visible]] functions by
+-    // nm_air_compile, so they are part of the key, sorted by name.
+-    std::map<std::string, std::array<uint8_t, 32>> sibling_map;
+-    if (primary_fe && primary_arc.functions.size() > 1u) {
+-        for (const auto &sfe : primary_arc.functions) {
++    // The other functions of the caller's MTLB can be resolved as [[visible]] functions by nm_air_compile,
++    // so they are part of the key. A symbol that req->linked_functions / req->stitched_functions provides
++    // replaces the MTLB's own function, whose bytes are then irrelevant: list the remaining ones by name.
++    // Otherwise the digest of the whole MTLB covers them.
++    const size_t primary_fn_count = primary_fe ? primary_idx->arc.functions.size() : 0u;
++    bool overridden = false;
++    if (primary_fn_count > 1u) {
++        for (const auto &[sym, lc] : lf_map) overridden = overridden || primary_idx->by_symbol.count(sym) != 0u;
++        for (const auto &[sym, sg] : sg_map) overridden = overridden || primary_idx->by_symbol.count(sym) != 0u;
++    }
++    if (primary_fn_count <= 1u) {
++        put_u32(buf, 0u);
++    } else if (!overridden) {
++        put_u32(buf, 1u);
++        put_bytes(buf, primary_idx->digest, 32u);
++    } else {
++        std::map<std::string, std::array<uint8_t, 32>> sibling_map;
++        for (const auto &sfe : primary_idx->arc.functions) {
+             if (&sfe == primary_fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) {
+                 continue;
+             }
+             const std::string sym = strip_vis_suffix(sfe.name);
+             if (lf_map.count(sym) || sg_map.count(sym)) continue;
+             std::array<uint8_t, 32> sh{};
+-            mtlb_entry_fast_hash(sfe, sh.data());
++            nm::air::mtlb_entry_hash(sfe, sh.data());
+             sibling_map[sym] = sh;
+         }
+-    }
+-    put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
+-    for (const auto &[sym, sh] : sibling_map) {
+-        put_lstr(buf, sym);
+-        put_bytes(buf, sh.data(), 32u);
++        put_u32(buf, 2u);
++        put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
++        for (const auto &[sym, sh] : sibling_map) {
++            put_lstr(buf, sym);
++            put_bytes(buf, sh.data(), 32u);
++        }
+     }
+ 
+     nm::air::sha256_bytes(buf.data(), buf.size(), out_key->bytes);
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 8f29c63..b39e87d 100644
+index 8f29c63..a9e93eb 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -265,7 +265,8 @@ extern "C" {
+@@ -3,6 +3,7 @@
+ #include "air_to_nir/air_to_nir.hpp"
+ #include "air_to_nir/bitcode_reader.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
++#include "mtlb_index.hpp"
+ #include "air_to_nir_internal.hpp"
+ 
+ #include <algorithm>
+@@ -265,7 +266,8 @@ extern "C" {
  NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
      if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
      *out_compiler = nullptr;
@@ -24,7 +242,7 @@ index 8f29c63..b39e87d 100644
          return NM_AIR_ERR_UNSUPPORTED_CHIP;
      }
  
-@@ -291,7 +292,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+@@ -291,7 +293,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
          // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
          // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
          ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
@@ -33,6 +251,221 @@ index 8f29c63..b39e87d 100644
                 (!a740_early_preamble_enabled() || early_preamble_disabled())) {
          // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
          // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+@@ -617,7 +619,7 @@ const char *nm_air_compiler_revision(void) {
+         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
+         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
+         // with pre-merge disk caches.
+-        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v124-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
+@@ -784,6 +786,36 @@ void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
+     std::free(funcs);
+ }
+ 
++NmAirMtlbIndex *nm_air_mtlb_index_create(const uint8_t *metallib_bytes, size_t metallib_size) {
++    std::unique_ptr<NmAirMtlbIndex> owned;
++    if (!metallib_bytes || metallib_size == 0) return nullptr;
++    (void)nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned);
++    return owned.release();
++}
++
++void nm_air_mtlb_index_destroy(NmAirMtlbIndex *index) { delete index; }
++
++static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
++                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count);
++
++NmAirStatus nm_air_mtlb_index_list_function_constants(const NmAirMtlbIndex *index,
++                                                      const char *function_name,
++                                                      NmAirFuncConstInfo **out_fcs,
++                                                      uint32_t *out_count) {
++    if (!index || !out_fcs || !out_count) return NM_AIR_ERR_INVALID_ARGUMENT;
++    *out_fcs = nullptr;
++    *out_count = 0;
++    const nm::air::MtlbFunctionEntry *fe = nullptr;
++    if (function_name && function_name[0] != '\0') {
++        fe = index->find(function_name);
++    } else if (index->arc.functions.size() == 1) {
++        fe = &index->arc.functions[0];
++    }
++    if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
++    if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) return NM_AIR_ERR_INVALID_BITCODE;
++    return list_function_constants(fe->bitcode_ptr, fe->bitcode_size, out_fcs, out_count);
++}
++
+ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
+                                                     size_t metallib_size,
+                                                     const char *function_name,
+@@ -795,28 +827,22 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
+     *out_fcs = nullptr;
+     *out_count = 0;
+ 
++    std::unique_ptr<NmAirMtlbIndex> owned;
++    if (const NmAirMtlbIndex *index = nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned)) {
++        return nm_air_mtlb_index_list_function_constants(index, function_name, out_fcs, out_count);
++    }
+     const uint8_t *bc_ptr = nullptr;
+     size_t bc_size = 0;
+-    nm::air::MtlbArchive arc;
+     std::string err;
+-
+-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
+-        const nm::air::MtlbFunctionEntry *fe = nullptr;
+-        if (function_name && function_name[0] != '\0') {
+-            fe = arc.find_function(function_name);
+-        } else if (arc.functions.size() == 1) {
+-            fe = &arc.functions[0];
+-        }
+-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+-        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
+-            return NM_AIR_ERR_INVALID_BITCODE;
+-        }
+-        bc_ptr = fe->bitcode_ptr;
+-        bc_size = fe->bitcode_size;
+-    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
++    if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+         return NM_AIR_ERR_INVALID_MTLB;
+     }
++    return list_function_constants(bc_ptr, bc_size, out_fcs, out_count);
++}
+ 
++static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
++                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count) {
++    std::string err;
+     struct FcListCache {
+         std::mutex mu;
+         std::unordered_map<std::string, std::vector<NmAirFuncConstInfo>> map;
+@@ -825,10 +851,9 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
+     uint8_t bc_digest[32]{};
+     nm::air::sha256_bytes(bc_ptr, bc_size, bc_digest);
+     std::string fc_key;
+-    fc_key.reserve(32u + sizeof(size_t) + 64u);
++    fc_key.reserve(32u + sizeof(size_t));
+     fc_key.append(reinterpret_cast<const char *>(bc_digest), 32u);
+     fc_key.append(reinterpret_cast<const char *>(&bc_size), sizeof(bc_size));
+-    if (function_name) fc_key.append(function_name);
+     {
+         std::lock_guard<std::mutex> lk(fc_cache.mu);
+         auto it = fc_cache.map.find(fc_key);
+diff --git a/cpp/air-to-nir/src/mtlb_index.hpp b/cpp/air-to-nir/src/mtlb_index.hpp
+new file mode 100644
+index 0000000..e09556d
+--- /dev/null
++++ b/cpp/air-to-nir/src/mtlb_index.hpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "air_to_nir/air_to_nir_cabi.h"
++#include "air_to_nir/mtlb_parser.hpp"
++
++#include <array>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++struct NmAirMtlbIndex {
++    const uint8_t *bytes = nullptr;
++    size_t size = 0;
++    nm::air::MtlbArchive arc;
++    // Views into arc.functions[i].name; the first entry of a repeated name wins, as in find_function().
++    std::unordered_map<std::string_view, uint32_t> by_name;
++    std::unordered_map<std::string_view, uint32_t> by_symbol; // name without the visible-reference suffix
++    // SHA-256 over every (symbol, content hash) pair, sorted, so entry order does not matter.
++    uint8_t digest[32]{};
++
++    const nm::air::MtlbFunctionEntry *find(const std::string &name) const {
++        const auto it = by_name.find(name);
++        return it == by_name.end() ? nullptr : &arc.functions[it->second];
++    }
++    bool describes(const uint8_t *p, size_t n) const { return p == bytes && n == size; }
++};
++
++namespace nm::air {
++// Content hash of one MTLB function entry: the HASH tag when the archive carries one, else SHA-256 of
++// the bitcode.
++void mtlb_entry_hash(const MtlbFunctionEntry &fe, uint8_t out_hash[32]);
++
++// Returns `given` when it describes [bytes, bytes + size); otherwise parses into `owned`. NULL on a bad MTLB.
++const NmAirMtlbIndex *resolve_mtlb_index(const NmAirMtlbIndex *given, const uint8_t *bytes, size_t size,
++                                         std::unique_ptr<NmAirMtlbIndex> &owned);
++} // namespace nm::air
+diff --git a/cpp/air-to-nir/src/mtlb_parser.cpp b/cpp/air-to-nir/src/mtlb_parser.cpp
+index 7f6599c..ae8e002 100644
+--- a/cpp/air-to-nir/src/mtlb_parser.cpp
++++ b/cpp/air-to-nir/src/mtlb_parser.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "air_to_nir/mtlb_parser.hpp"
++#include "mtlb_index.hpp"
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -497,4 +498,60 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+     return true;
+ }
+ 
++void mtlb_entry_hash(const MtlbFunctionEntry &fe, uint8_t out_hash[32]) {
++    bool has_hdr_hash = false;
++    for (size_t i = 0; i < 32u; ++i) {
++        if (fe.sha256[i] != 0u) {
++            has_hdr_hash = true;
++            break;
++        }
++    }
++    if (has_hdr_hash) {
++        std::memcpy(out_hash, fe.sha256, 32u);
++    } else if (fe.bitcode_ptr && fe.bitcode_size > 0) {
++        sha256_bytes(fe.bitcode_ptr, fe.bitcode_size, out_hash);
++    } else {
++        std::memset(out_hash, 0, 32u);
++    }
++}
++
++const NmAirMtlbIndex *resolve_mtlb_index(const NmAirMtlbIndex *given, const uint8_t *bytes, size_t size,
++                                         std::unique_ptr<NmAirMtlbIndex> &owned) {
++    if (given && given->describes(bytes, size)) return given;
++    auto idx = std::make_unique<NmAirMtlbIndex>();
++    std::string err;
++    if (!parse_mtlb(bytes, size, false, idx->arc, err)) return nullptr;
++    idx->bytes = bytes;
++    idx->size = size;
++    const auto &fns = idx->arc.functions;
++    static constexpr std::string_view kVis = ".MTL_VISIBLE_FN_REF";
++    std::vector<std::pair<std::string_view, std::array<uint8_t, 32>>> entries;
++    entries.reserve(fns.size());
++    idx->by_name.reserve(fns.size());
++    idx->by_symbol.reserve(fns.size());
++    for (uint32_t i = 0; i < fns.size(); ++i) {
++        const std::string_view name = fns[i].name;
++        std::string_view sym = name;
++        if (sym.size() > kVis.size() && sym.substr(sym.size() - kVis.size()) == kVis) sym.remove_suffix(kVis.size());
++        idx->by_name.emplace(name, i);
++        idx->by_symbol.emplace(sym, i);
++        if (fns.size() > 1u && fns[i].has_bitcode && fns[i].bitcode_ptr && fns[i].bitcode_size > 0) {
++            entries.emplace_back(sym, std::array<uint8_t, 32>{});
++            mtlb_entry_hash(fns[i], entries.back().second.data());
++        }
++    }
++    std::sort(entries.begin(), entries.end());
++    std::vector<uint8_t> buf;
++    buf.reserve(entries.size() * 80u);
++    for (const auto &[sym, sh] : entries) {
++        const uint32_t n = static_cast<uint32_t>(sym.size());
++        for (int shift = 0; shift < 32; shift += 8) buf.push_back(static_cast<uint8_t>(n >> shift));
++        buf.insert(buf.end(), sym.begin(), sym.end());
++        buf.insert(buf.end(), sh.begin(), sh.end());
++    }
++    sha256_bytes(buf.data(), buf.size(), idx->digest);
++    owned = std::move(idx);
++    return owned.get();
++}
++
+ } // namespace nm::air
 diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
 index e347a3a..e5a7a11 100644
 --- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
@@ -701,7 +1134,7 @@ index c95db17..e0b3683 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7e0f3c5..5a6bc70 100644
+index 7e0f3c5..cd9baa9 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -19,6 +19,8 @@
@@ -726,7 +1159,46 @@ index 7e0f3c5..5a6bc70 100644
  static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
      const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
      if (e != nullptr && e[0] != '\0') {
-@@ -1701,7 +1709,8 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
+@@ -1417,6 +1425,38 @@ static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
+     }
+     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+ }
++#if NM_V2_HAS_AIR_COMPILER
++@interface NMV2MtlbIndexBox : NSObject {
++@public
++    NmAirMtlbIndex *_index;
++}
++@end
++@implementation NMV2MtlbIndexBox
++- (void)dealloc {
++    nm_air_mtlb_index_destroy(_index);
++}
++@end
++
++// Directory of an MTLB, parsed on first use and kept as long as the NSData that every function of the
++// library shares. nil when the data is not an MTLB (raw bitcode).
++static const NmAirMtlbIndex *nm_v2_mtlb_index(NSData *metallib) {
++    if (metallib.length == 0u) return nullptr;
++    static const char kKey = 0;
++    NMV2MtlbIndexBox *box = objc_getAssociatedObject(metallib, &kKey);
++    if (!box) {
++        static std::mutex sMu;
++        std::lock_guard<std::mutex> lk(sMu);
++        box = objc_getAssociatedObject(metallib, &kKey);
++        if (!box) {
++            box = [[NMV2MtlbIndexBox alloc] init];
++            box->_index = nm_air_mtlb_index_create((const uint8_t *)metallib.bytes, metallib.length);
++            objc_setAssociatedObject(metallib, &kKey, box, OBJC_ASSOCIATION_RETAIN);
++        }
++    }
++    return box->_index;
++}
++#endif
++
+ #if NM_V2_HAS_AIR_REFLECTION_TYPES
+ static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
+     const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+@@ -1701,7 +1741,8 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
  static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
                                                      uint32_t *outPerItem,
                                                      uint32_t *outPerSp,
@@ -736,7 +1208,7 @@ index 7e0f3c5..5a6bc70 100644
      if (rawBytes == 0u) {
          if (outPerItem) *outPerItem = 0u;
          if (outPerSp) *outPerSp = 0u;
-@@ -1723,7 +1732,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+@@ -1723,7 +1764,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
          return NO;
      }
      const uint32_t perSp = (uint32_t)perSp64;
@@ -746,7 +1218,7 @@ index 7e0f3c5..5a6bc70 100644
      // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
      // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
      // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
-@@ -3284,6 +3294,52 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+@@ -3284,6 +3326,52 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
  static void nm_v2_ws_register_queue(id queue);
  static void nm_v2_ws_drain_pending_submits(void);
  
@@ -799,7 +1271,7 @@ index 7e0f3c5..5a6bc70 100644
  __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
      if (!nm_v2_is_compositor_name(getprogname())) return;
  
-@@ -3471,6 +3527,22 @@ static void nm_v2_apply_hud_to_metal_layer(id layerObj) {
+@@ -3471,6 +3559,22 @@ static void nm_v2_apply_hud_to_metal_layer(id layerObj) {
      }
  }
  
@@ -822,7 +1294,15 @@ index 7e0f3c5..5a6bc70 100644
  __attribute__((constructor)) static void nm_v2_init_ios_game_metal_hud(void) {
      @autoreleasepool {
          if (!nm_v2_is_ios_game_app()) return;
-@@ -13863,6 +13935,20 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+@@ -12979,6 +13083,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
+     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+     BOOL _hasFunctionConstantMetadata;
++    NMV2Function *_functionConstantSource; // Function this one was copied from while its metadata was still unread.
+     BOOL _stitchReflectionParsed;
+     NSArray *_stitchArguments;
+     id _stitchReturnType;
+@@ -13863,6 +13968,20 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
            linearBytesPerImage:(NSUInteger)linearBytesPerImage;
  @end
  
@@ -843,7 +1323,7 @@ index 7e0f3c5..5a6bc70 100644
  @implementation NMV2LinearTextureLayout
  + (void)load {
      Protocol *p = objc_getProtocol("MTLTextureLayout");
-@@ -13954,11 +14040,12 @@ - (void)_copyDirection:(BOOL)linearToTexture
+@@ -13954,11 +14073,12 @@ - (void)_copyDirection:(BOOL)linearToTexture
      const NSUInteger lw = (_width >> textureLevel) ? (_width >> textureLevel) : 1u;
      const NSUInteger lh = (_height >> textureLevel) ? (_height >> textureLevel) : 1u;
      const NSUInteger ld = _is3D ? ((_depth >> textureLevel) ? (_depth >> textureLevel) : 1u) : 1u;
@@ -861,7 +1341,7 @@ index 7e0f3c5..5a6bc70 100644
      if (textureRegion.size.width == 0u || textureRegion.size.height == 0u || textureRegion.size.depth == 0u) {
          return;
      }
-@@ -20542,6 +20629,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -20542,6 +20662,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
              ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
          const BOOL wantUbwc =
              !sDisableHeapUbwc && !isSmallHeapRt &&
@@ -869,7 +1349,81 @@ index 7e0f3c5..5a6bc70 100644
              ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
               (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
          if (wantUbwc) {
-@@ -44176,6 +44264,7 @@ - (id)_deviceWrapper {
+@@ -22692,6 +22813,7 @@ BOOL appendLinkedFunction(NMV2Function *lf,
+         } else {
+             al.metallib_bytes = lfBytes;
+             al.metallib_size = lfLen;
++            al.metallib_index = nm_v2_mtlb_index(lf->_metallibData);
+         }
+         al.entry_name = internNS(lf->_name);
+         if (lf->_constantValuesSnapshot) {
+@@ -22868,6 +22990,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             } else {
+                 req.metallib_bytes = fnBytes;
+                 req.metallib_size = fnLen;
++                req.metallib_index = nm_v2_mtlb_index(fn->_metallibData);
+             }
+             req.function_name = fn->_name.UTF8String;
+         } else {
+@@ -24223,6 +24346,16 @@ - (BOOL)_ensureGlirCompiled:(NSError **)error {
+ }
+ - (void)_ensureFunctionConstantMetadata {
+     [self _ensureGlirCompiled:nil];
++    NMV2Function *source = nil;
++    NMV2_LOCK(self) {
++        if (_hasFunctionConstantMetadata) return;
++        source = _functionConstantSource;
++        _functionConstantSource = nil;
++    }
++    if (source) {
++        [source _ensureFunctionConstantMetadata];
++        [self _copyFunctionConstantMetadataFrom:source];
++    }
+     NMV2_LOCK(self) {
+         if (_hasFunctionConstantMetadata) return;
+         if (!_metallibData || _metallibData.length == 0 || !_name || _name.length == 0) {
+@@ -24234,8 +24367,11 @@ - (void)_ensureFunctionConstantMetadata {
+ #if NM_V2_HAS_AIR_COMPILER
+         NmAirFuncConstInfo *fcs = nullptr;
+         uint32_t count = 0;
+-        const NmAirStatus st = nm_air_metallib_list_function_constants(
+-            (const uint8_t *)_metallibData.bytes, _metallibData.length, _name.UTF8String, &fcs, &count);
++        const NmAirMtlbIndex *mtlbIndex = nm_v2_mtlb_index(_metallibData);
++        const NmAirStatus st = mtlbIndex
++            ? nm_air_mtlb_index_list_function_constants(mtlbIndex, _name.UTF8String, &fcs, &count)
++            : nm_air_metallib_list_function_constants(
++                  (const uint8_t *)_metallibData.bytes, _metallibData.length, _name.UTF8String, &fcs, &count);
+         if (st == NM_AIR_OK) {
+             NSMutableDictionary<NSString *, MTLFunctionConstant *> *dict =
+                 [[NSMutableDictionary alloc] initWithCapacity:count];
+@@ -24271,8 +24407,7 @@ - (void)_ensureFunctionConstantMetadata {
+     }
+ }
+ - (void)_copyFunctionConstantMetadataFrom:(NMV2Function *)proto {
+-    if (!proto) return;
+-    [proto _ensureFunctionConstantMetadata];
++    if (!proto || proto == self) return;
+     NSDictionary<NSString *, MTLFunctionConstant *> *dict = nil;
+     NSSet<NSNumber *> *indices = nil;
+     BOOL hasMeta = NO;
+@@ -24285,6 +24420,8 @@ - (void)_copyFunctionConstantMetadataFrom:(NMV2Function *)proto {
+         _functionConstantsDictionary = dict;
+         _declaredFunctionConstantIndices = indices;
+         _hasFunctionConstantMetadata = hasMeta;
++        // Reading the metadata decodes the function's bitcode, so leave it until something asks for it.
++        _functionConstantSource = hasMeta ? nil : proto;
+     }
+ }
+ - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
+@@ -25452,6 +25589,7 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
+         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
+         fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
++        fn->_functionConstantSource = src->_hasFunctionConstantMetadata ? nil : src;
+         fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
+         fn->_stitchArguments = src->_stitchArguments;
+         fn->_stitchReturnType = src->_stitchReturnType;
+@@ -44176,6 +44314,7 @@ - (id)_deviceWrapper {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -877,7 +1431,7 @@ index 7e0f3c5..5a6bc70 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -44224,6 +44313,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
+@@ -44224,6 +44363,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -885,7 +1439,7 @@ index 7e0f3c5..5a6bc70 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -44251,6 +44341,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+@@ -44251,6 +44391,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -893,7 +1447,7 @@ index 7e0f3c5..5a6bc70 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-@@ -45548,6 +45639,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -45548,6 +45689,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
@@ -901,7 +1455,7 @@ index 7e0f3c5..5a6bc70 100644
          (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
          mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-@@ -48132,6 +48224,48 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -48132,6 +48274,48 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
                                       length:(NSUInteger)length
                                   descriptor:(MTLTextureDescriptor *)desc
                                  deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
@@ -950,7 +1504,7 @@ index 7e0f3c5..5a6bc70 100644
      if (!bytes || length == 0 || !desc || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
          nm_v2_oslog_err("newTexNoCopy -> nil (invalid_args bytes=%p len=%lu fmt=%lu %lux%lu)",
                          bytes, (unsigned long)length,
-@@ -48663,7 +48797,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+@@ -48663,7 +48847,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
      }
      const size_t sz = (size_t)st.st_size;
      struct statfs sfs{};
@@ -960,7 +1514,7 @@ index 7e0f3c5..5a6bc70 100644
      if (roMount) {
          void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
          close(fd);
-@@ -50685,8 +50820,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50685,8 +50870,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
  
  static const char *nm_v2_compiler_rev_str(void) {
  #if NM_V2_HAS_AIR_COMPILER
@@ -976,7 +1530,7 @@ index 7e0f3c5..5a6bc70 100644
  #else
      return "nm-v2-no-air";
  #endif
-@@ -50996,7 +51136,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50996,7 +51186,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
      uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
      if (fn->_pvtmemSizeBytes > 0u) {
          uint64_t pvtTotalBo = 0ULL;
@@ -985,7 +1539,7 @@ index 7e0f3c5..5a6bc70 100644
              if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
              return nil;
          }
-@@ -51950,7 +52090,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51950,7 +52140,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (vsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -994,7 +1548,7 @@ index 7e0f3c5..5a6bc70 100644
              !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -51965,7 +52105,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51965,7 +52155,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (fsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -1003,7 +1557,7 @@ index 7e0f3c5..5a6bc70 100644
              !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -53275,14 +53415,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+@@ -53275,14 +53465,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
      sp.lod_min_clamp = 0.0f;
      sp.lod_max_clamp = 1000.0f;
      if (descriptor) {

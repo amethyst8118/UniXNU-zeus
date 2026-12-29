@@ -570,7 +570,7 @@ index abb4fc4..afb481e 100644
              : A6XX_TEX_NEAREST;
      const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index a9a4b4c..c9307b8 100644
+index 4476133..c9307b8 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -500,7 +500,7 @@ std::atomic<uint64_t> g_vsc_diag_over_budget{0};
@@ -603,60 +603,7 @@ index a9a4b4c..c9307b8 100644
      const uint32_t lrz_active_slots =
          std::min<uint32_t>(nm_pm4_lrz_active_slots(limits.chip_id), NM_PM4_LRZ_MAX_SLOTS);
      const uint32_t vsc_min_bo_bytes =
-@@ -2244,35 +2249,6 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
-         return stack_n + static_cast<uint32_t>(heap_added.size());
-     };
- 
--    // An inter-draw fetch barrier cannot order two primitives from one draw.
--    // Skip the extra ordering for draws known to generate at most one primitive,
--    // including the common single-instance full-screen triangle.
--    auto may_overlap = [](const NmCommandRecord &draw) {
--        uint32_t prim, count, instances;
--        if (draw.opcode == NM_CMD_DRAW_PRIMITIVES) {
--            prim = static_cast<uint32_t>(draw.inline_args[0]);
--            count = static_cast<uint32_t>(draw.inline_args[1] >> 32);
--            instances = static_cast<uint32_t>(draw.inline_args[2]);
--        } else if (draw.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
--            prim = static_cast<uint32_t>(draw.inline_args[1]);
--            count = static_cast<uint32_t>(draw.inline_args[2]);
--            instances = static_cast<uint32_t>(draw.inline_args[2] >> 32);
--        } else {
--            return true; // indirect counts are GPU data
--        }
--        if (!instances || !count) return false;
--        if (instances > 1u) return true;
--        switch (prim) {
--            case NM_PRIM_POINT_LIST: return count > 1u;
--            case NM_PRIM_LINE_LIST: return count >= 4u;
--            case NM_PRIM_LINE_STRIP: return count > 2u;
--            case NM_PRIM_TRIANGLE_LIST: return count >= 6u;
--            case NM_PRIM_TRIANGLE_STRIP:
--            case NM_PRIM_TRIANGLE_FAN: return count > 3u;
--            default: return true;
--        }
--    };
--
-     // Scan one validated pass once, including the budget needed on a
-     // GMEM -> SYSMEM demotion, tile_reset_mask, multitile GMEM safety,
-     // scissor clip union, empty-pass elision check, and first FS VAs.
-@@ -2283,7 +2259,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
-         uint32_t tile_reset_mask;
-         uint32_t sc_ux0, sc_uy0, sc_ux1, sc_uy1;
-         uint64_t first_fs_va, first_fb_fs_va;
--        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, fb_overlap;
-+        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
-         bool unsafe_multitile_gmem;
-         bool empty_pass_has_other_cmd;
-         bool sc_clip_ok;
-@@ -2477,7 +2453,6 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
-                     seen_first_draw = true;
-                     f.empty_pass_has_other_cmd = true;
-                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
--                    if (pipe_fb && !f.fb_overlap && may_overlap(c)) f.fb_overlap = true;
-                     ++f.draws;
-                     if (f.sc_clip_ok) {
-                         if (!sc_valid) {
-@@ -4549,7 +4524,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -4519,7 +4524,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                          // all-TILE6_3 multi-tile, heavy multi-tile 3D depth (>=16 draws), multi-tile
                          // HDR float, and A750 / NATIVE_METAL_PREFER_SYSMEM_1X=1 passes directly to SYSMEM.
                          const bool a740_prefer_sysmem_1x =
@@ -665,7 +612,7 @@ index a9a4b4c..c9307b8 100644
                              a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
                          if (!preferGmem1x &&
                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-@@ -4750,7 +4725,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -4720,7 +4725,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                      }
                                  }
                                  const bool a740_gmem_clear_ubwc =
@@ -674,7 +621,7 @@ index a9a4b4c..c9307b8 100644
                                      a740_gmem_clear_ubwc_enabled() &&
                                      has_tiled_or_ubwc && !has_stored_linear_color &&
                                      any_clear && !any_load && !has_indirect_draw &&
-@@ -4837,7 +4812,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -4807,7 +4812,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                  // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
                                  // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
                                  const bool a740_high_tile_color_early =
@@ -683,7 +630,7 @@ index a9a4b4c..c9307b8 100644
                                      !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                      (early_draw_count >= 1u) &&
                                      any_persistent_color && !has_transient_color &&
-@@ -4851,11 +4826,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -4821,11 +4826,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                      return e && e[0] != '\0' && e[0] != '0';
                                  }();
                                  const bool a740_zero_draw_linear_multi_tile =
@@ -697,7 +644,7 @@ index a9a4b4c..c9307b8 100644
                                      a740_3d_sysmem_1x_enabled() &&
                                      (limits.lrz_tracker != nullptr) &&
                                      (plan.total_tiles <= 4u) &&
-@@ -5984,7 +5959,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -5954,7 +5959,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                              atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
                              atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
                              bool fb_persistent_1x_ok = false;
@@ -706,7 +653,7 @@ index a9a4b4c..c9307b8 100644
                                  a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) &&
                                  (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                                  gmem_active_tiles > 1u) {
-@@ -6171,7 +6146,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -6141,7 +6146,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                          bool fb_fetch_gmem_unsupported = false;
                          if (is_fb_fetch_pass && !fb_fetch_pre_vsc_demote) {
                              const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
@@ -715,7 +662,7 @@ index a9a4b4c..c9307b8 100644
                                                             gmem_fb_desc_words, gmem_fb_tex_count)) {
                                  fb_fetch_gmem_unsupported = true;
                              } else {
-@@ -6218,7 +6193,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -6188,7 +6193,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                              return (e && e[0] != '\0') ? static_cast<uint32_t>(strtoul(e, nullptr, 10)) : 0u;
                          }();
                          bool post_a740_gmem_clear_ubwc = false;
@@ -724,7 +671,7 @@ index a9a4b4c..c9307b8 100644
                              a740_gmem_clear_ubwc_enabled() &&
                              !preferGmem1x &&
                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-@@ -6316,7 +6291,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -6286,7 +6291,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                              all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
                              if (all_persistent_tiled63_1x &&
                                  ((vsc_eligible_base && vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) ||
@@ -733,7 +680,7 @@ index a9a4b4c..c9307b8 100644
                                    vsc_eligible_base && !post_any_load &&
                                    pass_draw_count >= a740_vsc_promote_min_draws()) ||
                                   (limits.chip_id == NM_ADRENO750_CHIP_ID && post_any_clear && !post_any_load) ||
-@@ -6386,7 +6361,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -6356,7 +6361,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                              !post_any_linear_color &&
                              (pass_draw_count >= a740_vsc_promote_min_draws());
                          const bool a740_linear_mrt_ls_demote =
@@ -742,7 +689,7 @@ index a9a4b4c..c9307b8 100644
                              a740_demote_linear_mrt_ls_enabled() &&
                              !preferGmem1x &&
                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-@@ -6397,7 +6372,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -6367,7 +6372,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                          const uint32_t post_color_tile_limit =
                              a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
                          const bool a740_high_tile_color_demote =
@@ -751,7 +698,7 @@ index a9a4b4c..c9307b8 100644
                              !post_a740_gmem_clear_ubwc &&
                              !a740_vsc_promote_ok &&
                              !preferGmem1x &&
-@@ -6754,7 +6729,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -6724,7 +6729,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                              // pack GMEM FB-fetch descriptors now so GMEM executes cleanly.
                              if (fb_fetch_pre_vsc_demote && gmem_fb_tex_count == 0u) {
                                  const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
@@ -760,25 +707,7 @@ index a9a4b4c..c9307b8 100644
                                                                 gmem_fb_desc_words, gmem_fb_tex_count)) {
                                      return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                                  }
-@@ -6867,11 +6842,12 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
-                                 st = writer.emit_a750_bv_wait_for_br(false);
-                                 if (st != NM_EMIT_OK) return st;
-                             }
--                            // On A740 a framebuffer read can depend on an earlier primitive
--                            // in this draw even without a declared raster-order group.
--                            // Leave ordinary geometry and single-primitive fetch passes alone.
--                            const bool gmem_fb_order = raster_order_feedback ||
--                                (writer.chip_id() == NM_ADRENO740_CHIP_ID && merged.fb_overlap);
-+                            // Mesa Turnip tu_pipeline.cc:3823-3835: FLUSH_PER_OVERLAP_AND_OVERWRITE is
-+                            // only needed in GMEM for explicit raster-order feedback (raster_order_group),
-+                            // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
-+                            // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
-+                            // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
-+                            const bool gmem_fb_order = raster_order_feedback;
-                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
-                                                          sep_stencil_ptr, cb_pass);
-                             if (st != NM_EMIT_OK) return st;
-@@ -7681,7 +7657,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+@@ -7652,7 +7657,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                  return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                              }
                              if (sys_fb_mask != 0u) {
@@ -787,7 +716,7 @@ index a9a4b4c..c9307b8 100644
                                                                 sys_fb_desc_words, sys_fb_tex_count)) {
                                      g_pm4_last_tag = "sys_fb_pack";
                                      return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-@@ -11843,6 +11819,7 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
+@@ -11814,6 +11819,7 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
  }
  
  NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
@@ -795,7 +724,7 @@ index a9a4b4c..c9307b8 100644
      const NmRenderPipelinePayload *pl,
      const NmRenderPipelineMrtExtPayload *mrt_ext,
      const NmRenderPipelineLinkageExtPayload *link_ext,
-@@ -11858,6 +11835,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+@@ -11829,6 +11835,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
      try {
  #endif
          nm::pm4::IbLimits lim{};
@@ -803,7 +732,7 @@ index a9a4b4c..c9307b8 100644
          lim.max_segments = 1;
          lim.emit_ib1_preamble = false;
          lim.max_dwords_per_ib = 1024u;
-@@ -11890,6 +11868,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+@@ -11861,6 +11868,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
  }
  
  NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
@@ -811,7 +740,7 @@ index a9a4b4c..c9307b8 100644
      const NmRenderPipelinePayload *pl,
      const NmRenderPipelineMrtExtPayload *mrt_ext,
      const NmRenderPipelineLinkageExtPayload *link_ext,
-@@ -11905,6 +11884,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+@@ -11876,6 +11884,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
      try {
  #endif
          nm::pm4::IbLimits lim{};
@@ -1008,72 +937,10 @@ index 846f918..f7a6894 100644
      const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);
      const auto gras_interp = GRAS_CL_INTERP_CNTL(
 diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-index af012b2..e0b3683 100644
+index c95db17..e0b3683 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -8719,61 +8719,6 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
-         nm::pm4::SegmentedBatch batch{};
-         assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch) == NM_EMIT_OK);
-         assert(batch.segments.size() == 1u);
--        // An inter-draw framebuffer barrier cannot order overlapping primitives
--        // within a draw. Keep the fast path for one full-screen triangle.
--        auto fetch_order = [&](uint32_t chip, uint32_t prim, uint32_t count, uint32_t instances,
--                               uint32_t opcode = NM_CMD_DRAW_PRIMITIVES, bool fetch = true) {
--            auto variant = cmds;
--            auto resources = ress;
--            auto payload = pl;
--            if (!fetch) {
--                auto ordinary = pso;
--                ordinary.fs_flags = 0;
--                // Only the *second* pipeline reads the attachment. It draws one triangle.
--                memcpy(payload.data() + variant[1].payload_offset, &ordinary, sizeof(ordinary));
--            }
--            auto &draw = variant.at(3);
--            assert(draw.opcode == NM_CMD_DRAW_PRIMITIVES);
--            if (opcode == NM_CMD_DRAW_PRIMITIVES) {
--                draw.inline_args[0] = prim;
--                draw.inline_args[1] = static_cast<uint64_t>(count) << 32;
--                draw.inline_args[2] = instances;
--            } else {
--                resources.push_back(make_res(13, NM_RES_BUFFER, 0x0000000180000000ULL, 4096, as_gen));
--                draw.opcode = opcode;
--                draw.resource_start = 3u;
--                draw.resource_count = 1u;
--                draw.inline_args[0] = resources[3].gpu_addr.va;
--                if (opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
--                    draw.inline_args[1] = prim | (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
--                    draw.inline_args[2] = count | (static_cast<uint64_t>(instances) << 32);
--                    draw.inline_args[4] = 4096ULL;
--                } else {
--                    assert(opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT);
--                    draw.inline_args[1] = prim | (1ULL << 32);
--                    draw.inline_args[2] = 16ULL;
--                }
--            }
--            auto stream = build_batch(as_gen, variant, resources, rels, {}, payload);
--            auto gpu = lim;
--            gpu.chip_id = chip;
--            nm::pm4::SegmentedBatch result{};
--            assert(nm::pm4::emit_command_batch(stream.data(), stream.size(), as_gen, gpu, result) == NM_EMIT_OK);
--            uint32_t sc = 0;
--            assert(last_reg_value(result.words, 0x80a0u /* GRAS_SC_CNTL */, &sc));
--            return (sc >> 3u) & 3u;
--        };
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1) == 0u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 3u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 2) == 3u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_STRIP, 4, 1) == 3u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_LINE_LIST, 2, 1) == 0u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_POINT_LIST, 2, 1) == 3u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 3, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 0u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 6, 1, NM_CMD_DRAW_INDEXED_PRIMITIVES) == 3u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 0, 0, NM_CMD_DRAW_PRIMITIVES_INDIRECT) == 3u);
--        assert(fetch_order(NM_ADRENO740_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1, NM_CMD_DRAW_PRIMITIVES, false) == 0u);
--        assert(fetch_order(NM_ADRENO750_CHIP_ID, NM_PRIM_TRIANGLE_LIST, 768, 1) == 0u);
-         // Must STAY in GMEM + IB2. With zero-split inline IB2 FB-load (default), the SB6_FS_TEX
-         // load is spliced once into the single body IB2 (1 CP_INDIRECT_BUFFER patch per tile +
-         // 2 IB2-in-IB2 patches for CP_LOAD_STATE6_FRAG and SP_PS_TEXMEMOBJ_BASE). With
-@@ -9106,7 +9051,7 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
+@@ -9051,7 +9051,7 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
  
          uint32_t sds_words[512]{};
          uint32_t sds_cnt = 0u;
@@ -1082,7 +949,7 @@ index af012b2..e0b3683 100644
                                                    sds_words, 512u, &sds_cnt) == NM_EMIT_OK);
          assert(sds_cnt >= 100u && sds_cnt <= 320u);
  
-@@ -9593,9 +9538,9 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
+@@ -9538,9 +9538,9 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
              uint32_t sds_norm = 0u, sds_fbA = 0u;
              if (cfg.sds) {
                  uint32_t buf[512]{};
@@ -1094,7 +961,7 @@ index af012b2..e0b3683 100644
                                                            buf, 512u, &sds_fbA) == NM_EMIT_OK);
                  // SP_UPDATE_CNTL stays inline: the SDS group never carries it.
                  for (const auto &[reg, val] : extract_reg_writes(buf, sds_fbA)) {
-@@ -9744,7 +9689,7 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
+@@ -9689,7 +9689,7 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
          uint32_t sds1 = 0u;
          if (p1_sds) {
              uint32_t buf[512]{};
@@ -1103,7 +970,7 @@ index af012b2..e0b3683 100644
                                                        buf, 512u, &sds1) == NM_EMIT_OK);
          }
          std::vector<uint8_t> pl;
-@@ -12260,13 +12205,13 @@ void test_fs_prefetch_reemitted_after_pipeline_bind() {
+@@ -12205,13 +12205,13 @@ void test_fs_prefetch_reemitted_after_pipeline_bind() {
          uint32_t sds_a = 0u, sds_b = 0u;
          if (cfg.sds) {
              uint32_t buf[512]{};
@@ -1119,7 +986,7 @@ index af012b2..e0b3683 100644
                                                        buf, 512u, &sds_b) == NM_EMIT_OK);
              for (const auto &[reg, val] : extract_reg_writes(buf, sds_b)) {
                  (void)val;
-@@ -15744,7 +15689,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+@@ -15689,7 +15689,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
              uint32_t bin_sds[256]{};
              uint32_t bin_cnt = 0u;
              assert(nm_pm4_a740_compile_pso_draw_state_binning(
@@ -1128,7 +995,7 @@ index af012b2..e0b3683 100644
              assert(bin_cnt > 0u && bin_cnt < 128u);
              const uint32_t reg_prog0 = SP_REG_PROG_ID_0(A7XX, .dword = 0u).reg;
              bool saw_vs_base = false, saw_prog0 = false, saw_vfd1 = false;
-@@ -19043,8 +18988,8 @@ int main(int argc, char **argv) {
+@@ -18988,8 +18988,8 @@ int main(int argc, char **argv) {
  
          uint32_t sds1[512]{}, bin1[512]{};
          uint32_t sds1_n = 0u, bin1_n = 0u;
@@ -1139,7 +1006,7 @@ index af012b2..e0b3683 100644
          assert(sds1_n > 40u && bin1_n > 20u);
  
          nm::pso_cache::Record rec{};
-@@ -19083,8 +19028,8 @@ int main(int argc, char **argv) {
+@@ -19028,8 +19028,8 @@ int main(int argc, char **argv) {
          ext2.fs_pvtmem_va = 0x0000004456780000ULL;
          uint32_t sds2_cold[512]{}, bin2_cold[512]{};
          uint32_t sds2_n = 0u, bin2_n = 0u;
@@ -1150,7 +1017,7 @@ index af012b2..e0b3683 100644
          assert(sds2_n == sds1_n && bin2_n == bin1_n);
  
          // Round-trip via BOTH sharded `.nmpso` AND flat Seatbelt `functions<u64>.data` layouts!
-@@ -19148,6 +19093,115 @@ int main(int argc, char **argv) {
+@@ -19093,6 +19093,115 @@ int main(int argc, char **argv) {
          }
          std::printf("PASS: Persistent PSO disk cache PM4 SDS bit-for-bit relocation parity (sharded .nmpso + flat Seatbelt functions<u64>.data)\n");
      }
@@ -1267,7 +1134,7 @@ index af012b2..e0b3683 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 539a785..02cb434 100644
+index 7e0f3c5..02cb434 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -19,6 +19,8 @@
@@ -1460,7 +1327,17 @@ index 539a785..02cb434 100644
  __attribute__((constructor)) static void nm_v2_init_ios_game_metal_hud(void) {
      @autoreleasepool {
          if (!nm_v2_is_ios_game_app()) return;
-@@ -12976,6 +13085,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+@@ -5089,9 +5198,6 @@ static id nm_v2_publish_pipeline(NMV2DeviceState *st, NSString *key, id pso) {
+     evicted = nil;
+     return pso;
+ }
+-static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+-    return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+-}
+ static inline IOSurfaceRef nm_v2_root_owner_surface(NMV2IoSurfaceRoot *r) {
+     if (!r) return nullptr;
+     if (r->_ubwcAnchorSurface) return r->_ubwcAnchorSurface;
+@@ -12979,6 +13085,7 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
      NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
      NSSet<NSNumber *> *_declaredFunctionConstantIndices;
      BOOL _hasFunctionConstantMetadata;
@@ -1468,7 +1345,7 @@ index 539a785..02cb434 100644
      BOOL _stitchReflectionParsed;
      NSArray *_stitchArguments;
      id _stitchReturnType;
-@@ -13860,6 +13970,20 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
+@@ -13863,6 +13970,20 @@ - (void)copyFromTextureMemory:(const void *)textureMemory
            linearBytesPerImage:(NSUInteger)linearBytesPerImage;
  @end
  
@@ -1489,7 +1366,7 @@ index 539a785..02cb434 100644
  @implementation NMV2LinearTextureLayout
  + (void)load {
      Protocol *p = objc_getProtocol("MTLTextureLayout");
-@@ -13951,11 +14075,12 @@ - (void)_copyDirection:(BOOL)linearToTexture
+@@ -13954,11 +14075,12 @@ - (void)_copyDirection:(BOOL)linearToTexture
      const NSUInteger lw = (_width >> textureLevel) ? (_width >> textureLevel) : 1u;
      const NSUInteger lh = (_height >> textureLevel) ? (_height >> textureLevel) : 1u;
      const NSUInteger ld = _is3D ? ((_depth >> textureLevel) ? (_depth >> textureLevel) : 1u) : 1u;
@@ -1507,6 +1384,16 @@ index 539a785..02cb434 100644
      if (textureRegion.size.width == 0u || textureRegion.size.height == 0u || textureRegion.size.depth == 0u) {
          return;
      }
+@@ -14674,6 +14796,9 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
+     std::vector<NMV2CsTexSnap> _scratchCsTexSnaps; // Lazily allocated when active textures are bound.
+     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
++    // A useResource: declaration lasts beyond the dispatch that first registered
++    // the resource. Argument-buffer pointees are absent from ordinary slot tracking.
++    BOOL _pendingDeclaredBufferWrite;
+     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
+     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
 @@ -15102,6 +15227,40 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture
  // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
  // Detect direct writes to non-swapchain linear IOSurfaces so the compositor waits for GPU
@@ -1644,7 +1531,75 @@ index 539a785..02cb434 100644
          fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
          fn->_stitchArguments = src->_stitchArguments;
          fn->_stitchReturnType = src->_stitchReturnType;
-@@ -44194,6 +44378,7 @@ - (id)_deviceWrapper {
+@@ -25520,6 +25704,10 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+     fn->_directUboRefBufMask = src->_directUboRefBufMask;
+     fn->_uboSlotMask = src->_uboSlotMask;
+     memcpy(fn->_uboSlotSizes, src->_uboSlotSizes, sizeof(fn->_uboSlotSizes));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+     fn->_usedBufSlotMask = src->_usedBufSlotMask;
+     fn->_directBindlessBufMask = src->_directBindlessBufMask;
+     fn->_rwBufSlotMask = src->_rwBufSlotMask;
+@@ -37387,6 +37575,7 @@ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+             }
+             return;
+         }
++        if (scope & MTLBarrierScopeBuffers) _pendingDeclaredBufferWrite = NO;
+         _cmdBuf->_hasGpuCommands = YES;
+     }
+ }
+@@ -37882,6 +38071,7 @@ - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [
+     }
+ }
+ - (void)_resetComputeBatchStateOnSplit {
++    _pendingDeclaredBufferWrite = NO;
+     if (_pipeline) _computePipelineDirty = YES;
+     _csBindlessDirty = YES;
+     _csHasEmittedBindless = NO;
+@@ -38414,7 +38604,9 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     if ((preActiveTexLo | preActiveTexHi) != 0ULL && _scratchCsTexSnaps.size() < 128u) {
+         _scratchCsTexSnaps.resize(128u);
+     }
++    bool declaresWritableBuffer = false;
+     auto buildCsTexSnapsAndAcc = [&]() -> BOOL {
++        declaresWritableBuffer = false;
+         _scratchPhysAcc.clear();
+         auto snapOne = [&](uint32_t t) -> BOOL {
+             __unsafe_unretained NMV2Texture *tex = _boundTextures[t];
+@@ -38500,6 +38692,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 const BOOL dw = (entry->_usage & MTLResourceUsageWrite) != 0;
+                 if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
+                     NMV2Buffer *db = (NMV2Buffer *)entry->_resource;
++                    declaresWritableBuffer |= dw;
+                     if (db->_physRange.byteExtent != 0ULL) {
+                         nm_v2_append_buffer_subrange_access(_scratchPhysAcc, db, 0ULL, (uint64_t)db->_length, dw);
+                     }
+@@ -38568,6 +38761,14 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         nm_v2_cb_retain_fast(_cmdBuf, indirectBuf);
+     }
+ 
++    // Serial dispatches must see writes through persistent useResource: buffers
++    // even when the next argument table has a different token. One buffer
++    // barrier covers all such pointees. Keep concurrent encoders caller-ordered.
++    if (_pendingDeclaredBufferWrite) {
++        [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
++        if (_pendingDeclaredBufferWrite) return; // barrier failed, command buffer carries the error
++    }
++
+     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
+     const uint32_t openClShift = _pipeline->_isOpenCL ? 3u : 0u;
+     const BOOL needCsBindless =
+@@ -39363,6 +39564,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         _lastDpVec4 = dpVec4;
+         _hasLastDpWords = YES;
+     }
++    _pendingDeclaredBufferWrite = declaresWritableBuffer && _dispatchType == MTLDispatchTypeSerial;
+     if (nm_v2_prof_enabled() && _pipeline) {
+         const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
+             ? _pipeline->_function->_name.UTF8String : "<unnamed>";
+@@ -44176,6 +44378,7 @@ - (id)_deviceWrapper {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -1652,7 +1607,7 @@ index 539a785..02cb434 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -44242,6 +44427,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
+@@ -44224,6 +44427,7 @@ - (uint64_t)cmdBufArgsSize { return 48; }
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -1660,7 +1615,7 @@ index 539a785..02cb434 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -44269,6 +44455,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+@@ -44251,6 +44455,7 @@ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -1668,7 +1623,7 @@ index 539a785..02cb434 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-@@ -45566,6 +45753,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -45548,6 +45753,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
@@ -1676,7 +1631,7 @@ index 539a785..02cb434 100644
          (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
          mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-@@ -48150,6 +48338,48 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -48132,6 +48338,48 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
                                       length:(NSUInteger)length
                                   descriptor:(MTLTextureDescriptor *)desc
                                  deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
@@ -1725,7 +1680,7 @@ index 539a785..02cb434 100644
      if (!bytes || length == 0 || !desc || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
          nm_v2_oslog_err("newTexNoCopy -> nil (invalid_args bytes=%p len=%lu fmt=%lu %lux%lu)",
                          bytes, (unsigned long)length,
-@@ -48681,7 +48911,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+@@ -48663,7 +48911,8 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
      }
      const size_t sz = (size_t)st.st_size;
      struct statfs sfs{};
@@ -1735,7 +1690,7 @@ index 539a785..02cb434 100644
      if (roMount) {
          void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
          close(fd);
-@@ -50703,8 +50934,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50685,8 +50934,13 @@ - (void)newLibraryWithDescriptor:(id)descriptor
  
  static const char *nm_v2_compiler_rev_str(void) {
  #if NM_V2_HAS_AIR_COMPILER
@@ -1751,7 +1706,7 @@ index 539a785..02cb434 100644
  #else
      return "nm-v2-no-air";
  #endif
-@@ -51014,7 +51250,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+@@ -50996,7 +51250,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
      uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
      if (fn->_pvtmemSizeBytes > 0u) {
          uint64_t pvtTotalBo = 0ULL;
@@ -1760,7 +1715,7 @@ index 539a785..02cb434 100644
              if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
              return nil;
          }
-@@ -51968,7 +52204,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51950,7 +52204,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (vsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -1769,7 +1724,7 @@ index 539a785..02cb434 100644
              !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -51983,7 +52219,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+@@ -51965,7 +52219,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
      if (fsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -1778,7 +1733,7 @@ index 539a785..02cb434 100644
              !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -53293,14 +53529,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
+@@ -53275,14 +53529,15 @@ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
      sp.lod_min_clamp = 0.0f;
      sp.lod_max_clamp = 1000.0f;
      if (descriptor) {
@@ -1802,8 +1757,23 @@ index 539a785..02cb434 100644
          switch (descriptor.mipFilter) {
              case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A740_MIP_NEAREST; break;
              case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A740_MIP_LINEAR; break;
+@@ -54862,14 +55117,6 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (!st) return NO;
+     return [st _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO preserveLivePublishers:YES];
+ }
+-extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj) {
+-    NMV2DeviceState *st = nm_v2_state((id<MTLDevice>)devObj);
+-    if (!st || !st->_ioSurfaceRootCond) return 0u;
+-    [st->_ioSurfaceRootCond lock];
+-    const uint32_t cnt = (uint32_t)st->_idleIoSurfaceLru.count;
+-    [st->_ioSurfaceRootCond unlock];
+-    return cnt;
+-}
+ extern "C" BOOL nm_v2_test_tex_has_iosurface_backing(id texObj) {
+     NMV2Texture *t = (NMV2Texture *)texObj;
+     return t ? t->_hasIosurfaceBacking : NO;
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index 5ac23d2..2209a12 100644
+index 162f12d..2209a12 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -1147,7 +1147,8 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
@@ -1826,14 +1796,93 @@ index 5ac23d2..2209a12 100644
          BOOL same = NO;
          if (enc[0] == '@') {
              id a = object_getIvar(src, ivars[i]);
-@@ -8384,6 +8386,7 @@ static void test_ubwc_concurrency_and_backing_invariants(id<MTLDevice> dev) {
- extern "C" void nm_v2_test_age_idle_iosurface_roots_ns(id devObj, uint64_t deltaNs);
- extern "C" void nm_v2_test_sweep_expired_iosurface_roots(id devObj);
- extern "C" BOOL nm_v2_test_purge_idle_iosurface_roots_mempressure(id devObj);
-+extern "C" uint32_t nm_v2_test_idle_iosurface_count(id devObj);
- extern "C" BOOL nm_v2_test_tex_has_iosurface_backing(id texObj);
+@@ -8553,6 +8555,78 @@ static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastp
+     printf("PASS: live UBWC4 publisher survives 60s idle TTL + mempressure + reclaims on anchor release; _hasIosurfaceBacking fastpath verified\n");
+ }
  
- static void test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastpath(id<MTLDevice> dev) {
++static void test_serial_declared_buffer_dependencies(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLFunction> fn = make_reflected_function(dev, @"declared_buffer_cs", MTLFunctionTypeKernel, YES, 0u, NO);
++    const uint32_t mask = 1;
++    set_ivar_bytes(fn, "_usedBufSlotMask", &mask, sizeof(mask));
++    set_ivar_bytes(fn, "_uboSlotMask", &mask, sizeof(mask));
++    NSError *error = nil;
++    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&error];
++    assert(q && pso && !error);
++    id<MTLBuffer> a = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    id<MTLBuffer> tables[2] = {
++        [dev newBufferWithLength:256 options:MTLResourceStorageModeShared],
++        [dev newBufferWithLength:256 options:MTLResourceStorageModeShared],
++    };
++    const uint32_t dims[3] = {1, 1, 1};
++    id<MTLBuffer> indirect = [dev newBufferWithBytes:dims length:sizeof(dims) options:MTLResourceStorageModeShared];
++    assert(a && b && tables[0] && tables[1] && indirect);
++    auto check = [&](MTLDispatchType type, MTLResourceUsage usage, bool explicitBarrier, bool indirectDispatch) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:type];
++        assert(e);
++        [e setComputePipelineState:pso];
++        if (usage) {
++            [e useResource:a usage:usage];
++            [e useResource:b usage:usage];
++        }
++        for (int i = 0; i < 3; ++i) {
++            if (i && explicitBarrier) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++            [e setBuffer:tables[i % 2] offset:0 atIndex:0];
++            if (indirectDispatch)
++                [e dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
++                                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++            else
++                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++        }
++        [e endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(!cb.error && cb.status == MTLCommandBufferStatusCompleted);
++        std::vector<uint8_t> bytes(262144);
++        size_t len = 0;
++        uint64_t gen = 0;
++        assert(nm_v2_host_test_copy_last_frozen_batch(nm_v2_test_device_ffi(dev), bytes.data(), bytes.size(),
++                                                      &len, &gen) == NM_V2_OK);
++        assert(len >= sizeof(NmCommandBatchHeader));
++        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(bytes.data());
++        assert(hdr->commands_offset + hdr->command_count * sizeof(NmCommandRecord) <= len);
++        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(bytes.data() + hdr->commands_offset);
++        unsigned dispatches = 0, barriers = 0;
++        const bool needBarrier = explicitBarrier ||
++            (type == MTLDispatchTypeSerial && (usage & MTLResourceUsageWrite));
++        for (uint32_t i = 0; i < hdr->command_count; ++i) {
++            if (cmds[i].opcode == NM_CMD_BARRIER && cmds[i].inline_args[2] == 4u) ++barriers;
++            if (cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE || cmds[i].opcode == NM_CMD_DISPATCH_COMPUTE_INDIRECT) {
++                assert(barriers == (needBarrier ? dispatches : 0u));
++                ++dispatches;
++            }
++        }
++        assert(dispatches == 3 && barriers == (needBarrier ? 2u : 0u));
++    };
++    for (bool indirectDispatch : {false, true}) {
++        const MTLResourceUsage rw = MTLResourceUsageRead | MTLResourceUsageWrite;
++        check(MTLDispatchTypeSerial, rw, false, indirectDispatch);
++        check(MTLDispatchTypeSerial, rw, true, indirectDispatch);
++        check(MTLDispatchTypeSerial, MTLResourceUsageRead, false, indirectDispatch);
++        check(MTLDispatchTypeSerial, (MTLResourceUsage)0, false, indirectDispatch);
++        check(MTLDispatchTypeConcurrent, rw, false, indirectDispatch);
++        check(MTLDispatchTypeConcurrent, rw, true, indirectDispatch);
++    }
++}
++
+ int main() {
+     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
+     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
+@@ -8581,6 +8655,7 @@ int main() {
+         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
+         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
+         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
++        NMV2_RUN_TEST(test_serial_declared_buffer_dependencies, dev);
+         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
+         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
 index a5be5f6..bcd34d5 100644
 --- a/rust/metal-plan/src/layout.rs

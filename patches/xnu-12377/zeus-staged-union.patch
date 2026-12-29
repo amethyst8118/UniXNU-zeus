@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c	2026-11-21 15:45:30
 +++ b/bsd/kern/kern_exec.c	2026-11-21 15:45:30
-@@ -8951,8 +8951,314 @@
+@@ -8951,8 +8951,338 @@
  	}
  	zeus_migration_rerun_status = error;
  	printf("zeus-data: migration marker removal %d\n", error);
@@ -14,7 +14,7 @@
 + *  - owner-staged-apps=1 shows the OS volume's sealed /private/var/staged_system_apps read-only over /Applications, mounted while
 + *    /private/var is still the OS volume (the Data mount covers it next); the apps register as built-in system apps (static trust
 + *    cache), and lsd's database is dropped at every boot after the Data mount so lsd rebuilds it with them (a database written back
-+ *    after an unclean shutdown can miss them). The lsd container's UUID is made with the Data store, so it is searched for.
++ *    after an unclean shutdown can miss them) unless zeus-ls-store says that it was settled. The lsd container's UUID is made with the Data store, so it is searched for.
 + *  - migration-done=1 writes the seed's com.apple.migration.plist (LastSystemVersion 23F84) when Data has none (sheng-rerun-migration
 + *    removed it), so datamigrator does not start the migration.
 + * Never panics: each step only records a status and prints it.
@@ -94,6 +94,30 @@
 +	uint32_t enabled = 0;
 +	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
 +		return;
++	}
++	/* The package's note (ZeusLsStore.c): "clean" means lsd had finished and was quiet for a minute, so its database is whole.
++	 * It counts once: "busy" is written here, and "clean" again only when lsd has settled in this start. ls-rebuild=1 drops anyway. */
++	{
++		static const char note[] = "/private/var/ngpu/zeus-ls-store";
++		static const char clean[] = "clean 23F84 v1 \n", busy[] = "busy  23F84 v1 \n";
++		vfs_context_t ctx = vfs_context_current();
++		vnode_t vp = NULLVP;
++		char text[16] = {0};
++		int resid = 0;
++		uint32_t rebuild = 0;
++		int error = vnode_open(note, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++		if (!error) {
++			error = vn_rdwr(UIO_READ, vp, text, (int)sizeof(text), 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++			    vfs_context_proc(ctx));
++			vnode_close(vp, FREAD, ctx);
++		}
++		const int keep = !error && !resid && !memcmp(text, clean, sizeof(text)) &&
++		    !(PE_parse_boot_argn("ls-rebuild", &rebuild, sizeof(rebuild)) && rebuild);
++		if (keep && !native_gpu_addon_write(note, (const uint8_t *)busy, sizeof(busy) - 1, 0644, ctx)) {
++			zeus_ls_store_status = -2;
++			printf("zeus-apps: LaunchServices database kept (settled in the last start)\n");
++			return;
++		}
 +	}
 +	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
 +		                              "/private/var/containers/Data/System"};
@@ -315,7 +339,7 @@
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8996,6 +9302,8 @@
+@@ -8996,6 +9326,8 @@
  	    (error = copyout("/private/var", request.path, 13)) ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
  	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
@@ -324,7 +348,7 @@
  	native_owner_data_stage = 2;
  	error = mount(p, &request, &result);
  	if (error) goto done;
-@@ -9012,6 +9320,11 @@
+@@ -9012,6 +9344,11 @@
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
  	if (!error) zeus_migration_rerun(p, scratch);

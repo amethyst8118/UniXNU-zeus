@@ -9,7 +9,8 @@
 //   zeus-wifi=4  its M2: the chip reset, its two SMMU streams, the PCIe NoC vote, the firmware through BHI and BHIe (MhiBoot.c), mission mode.
 //                Firmware: the phone's own amss20.bin (modem_a /image; chip major version 2), installed by the GPU add-on in
 //                /private/var/ngpu/firmware/qca6490 (ZeusWifiFirmware.c). amss.bin is the first chip version's and is never offered. (works: gpum98)
-//   zeus-wifi=5  after BAR0, the driver instead of step 4 (ZeusWifiStack.cpp): it boots the chip itself and scans.
+//   zeus-wifi=5  after BAR0, the driver instead of step 4 (ZeusWifiStack.cpp): it boots the chip itself and scans. (works: gpum99)
+//   zeus-wifi=6  the same driver with en0 and iOS's Wi-Fi requests (WifiNet.cpp). The steps are known to work: no pauses, delay 60 s.
 // zeus-wifi-delay=<s> after the late probe, default 120: the home screen is up by then, so a stop is not mistaken for a boot problem.
 //
 // Supplies: the Tab S8 stopped when WLAN_EN rose with only smpe2 asked for, and ran on with all six (its v70, v77, v175a). They are asked for at
@@ -44,7 +45,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void thread_set_thread_name(thread_t, const char *);
 extern "C" int pmap_valid_address(uint64_t physical);   // osfmk/arm/pmap.h: the kernel manages this page
 extern "C" int zeus_wifi_firmware_read(const char *name, uint8_t **data, size_t *size);   // ZeusWifiFirmware.c
-extern "C" void zeus_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes);
+extern "C" void zeus_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offset_t cfg, uint8_t *window, uint64_t windowPa, uint32_t windowBytes, unsigned mode);
 
 #define LOG(fmt, ...) printf("zeus-wifi: " fmt "\n", ##__VA_ARGS__)
 
@@ -117,7 +118,7 @@ constexpr uint32_t kCmdDbSize = 0x20000;
 void mark(const char *next) {
   zeus_wifi_stats[35] = zeus_wifi_stats[35] + 1;
   LOG("next (%u): %s; if the log ends here, that stopped the board", zeus_wifi_stats[35], next);
-  IOSleep(2500);
+  if (gMode < 6) IOSleep(2500);
 }
 
 uint32_t branchesOff() {
@@ -849,7 +850,7 @@ void wifiThread(void *, wait_result_t) {
   if (gMode >= 2 && powerAndLink() && gMode >= 3 && assignBar() && gMode >= 4) {
     if (gMode == 4) firmwareBoot();
     else if ((chipRead(chip::kTcsrSocHwVersion) >> 8 & 0xf) != 2) LOG("stop: amss20.bin is for major version 2");
-    else if (lowOpen() && dmaPath()) zeus_wifi_stack_run(bar, gBarBytes, cfg, gLow, kLowPa, kLowBytes);   // returns only on an error
+    else if (lowOpen() && dmaPath()) zeus_wifi_stack_run(bar, gBarBytes, cfg, gLow, kLowPa, kLowBytes, gMode);   // returns only on an error
   }
   LOG("done at step %d", int(zeus_wifi_stats[0]));
   thread_terminate(current_thread());
@@ -861,6 +862,7 @@ extern "C" void sheng_wifi_probe(void) {
   unsigned mode = 0, value = 0;
   if (!PE_parse_boot_argn("zeus-wifi", &mode, sizeof(mode)) || !mode || gMode) return;
   gMode = mode;
+  if (mode >= 6) gDelay = 60;
   if (PE_parse_boot_argn("zeus-wifi-delay", &value, sizeof(value)) && value <= 600) gDelay = value;
   thread_t thread = THREAD_NULL;
   if (kernel_thread_start(wifiThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

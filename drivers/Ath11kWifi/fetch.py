@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-MODULE_URL, MODULE_COMMIT = 'https://github.com/UniXNU/Ath12kWifi.git', '61c3fac122ccfdc54c4adc70eae93c545918928c'
+MODULE_URL, MODULE_COMMIT = 'https://github.com/UniXNU/Ath12kWifi.git', '247804bdb864f8ac7c7f3f105ed00954ebaae171'
 module = Path(sys.argv[1]).resolve()
 
 

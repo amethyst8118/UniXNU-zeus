@@ -47,6 +47,7 @@ wifi = swap(wifi, 'ath12k_debug_mask = 0;', 'ath11k_debug_mask = b->diagnostics;
 wifi = cut(wifi, '/* The firmware copies its image into the host memory', "/* What the endpoint's configuration space says", '')
 wifi = swap(wifi, '  ddr_check(ab);\n', '')
 wifi = swap(wifi, 'struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0)', 'struct ath11k *ar = g_hw->priv')
+wifi = swap(wifi, 'g_hw ? ath12k_ah_to_ar(g_hw->priv, 0) : NULL', 'g_hw ? g_hw->priv : NULL')   # m3_run, module 247804b on
 wifi = cut(wifi, "/* The driver's counts of transmit completions", 'void nw_wifi_link_state', 'void nw_wifi_tx_reasons(char *b, int n) { (void)n; b[0] = 0; }\n')
 wifi = cut(wifi, '  struct ath12k_dp_link_peer_rate_info info', '  snprintf(text, size, "freq', '''  struct rate_info info = {}; u8 rssi = 0;
   spin_lock_bh(&ar->ab->base_lock);

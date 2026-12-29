@@ -15,6 +15,14 @@
     model = "Xiaomi 12 Pro";
     compatible = "xiaomi,zeus", "qcom,sm8450";
 
+    // The radio, for launchd: iOS starts wifid only when the device tree has "wlan" (_LimitLoadToDeviceTree). ZeusWifiProbe.cpp owns the
+    // PCIe resources; ZeusWifiStack.cpp fills in local-mac-address.
+    wlan {
+        compatible = "qcom,wcn6855";
+        unixnu,adt-name = "wlan";
+        status = "okay";
+    };
+
     // Nominal handoff range, as cupid/sheng. DarwinBoot owns the contiguous
     // window selected by [payload.adt] owned_memory_size from the UEFI map.
     memory@80000000 {

@@ -415,6 +415,10 @@ wifi_module = Path(os.environ.get('ZEUS_WIFI_MODULE', Path.home() / 'zeus-next/w
 wifi_driver = sorted((wifi_module / 'zeus/driver').glob('*.o'))
 assert len(wifi_driver) >= 100, f'no Wi-Fi driver in {wifi_module}: run scripts/build-zeus-wifi-driver.py'
 compile_cpp(ROOT / 'kits/sheng/ZeusWifiStack.cpp', OUT / 'ZeusWifiStack.o', extra=['-I', wifi_module / 'ath11k/include', '-mgeneral-regs-only'])
+# en0 and iOS's Wi-Fi requests (sheng WifiNet, 23F84 layouts): its classes are registered when the radio is ready (ZeusWifiStack.cpp netStart).
+compile_cpp(ROOT / 'kits/sheng/WifiNet.cpp', OUT / 'WifiNet.o', extra=['-I', wifi_module / 'ath11k/include'])
+wifi_net_late = OUT / 'WifiNet.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp', OUT / 'WifiNet.o', wifi_net_late])
 compile_c(ROOT / 'kits/sheng/MhiBoot.c', OUT / 'MhiBoot.o')
 compile_c(ROOT / 'kits/sheng/ZeusWifiFirmware.c', OUT / 'ZeusWifiFirmware.o', recipe='bsd/DEVELOPMENT/dlil.o.json', extra=['-Wno-unknown-warning-option'])
 # GPU memory pool outside the kernel's window (sheng GpuMemoryPool, zeus allow-list): sheng_gpu_pool_probe.
@@ -610,7 +614,7 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'LegacyDisplaySupport27.o', gop_late, OUT / 'ZeusDisplayStubs.o', OUT / 'KeyStoreProbe.o', keyevents_late,
      OUT / 'CpuFreqProbe.o', OUT / 'DisplayTimingProbe.o', OUT / 'ZeusUsbEth.o', OUT / 'ZeusTouchProbe.o',
      OUT / 'ZeusButtonProbe.o', hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
-     OUT / 'GpuMemoryPool.o', OUT / 'ZeusWifiProbe.o', OUT / 'MhiBoot.o', OUT / 'ZeusWifiFirmware.o', OUT / 'ZeusWifiStack.o', *wifi_driver,
+     OUT / 'GpuMemoryPool.o', OUT / 'ZeusWifiProbe.o', OUT / 'MhiBoot.o', OUT / 'ZeusWifiFirmware.o', OUT / 'ZeusWifiStack.o', wifi_net_late, *wifi_driver,
      OUT / 'ZeusGpuProbe.o', OUT / 'ZeusGpuFirmware.o'])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',

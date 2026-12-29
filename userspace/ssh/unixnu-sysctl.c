@@ -1,4 +1,5 @@
 // Read or set one kernel setting: unixnu-sysctl NAME | unixnu-sysctl NAME=NUMBER (iOS has no sysctl command).
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,10 @@ int main(int argc, char **argv) {
   const long long wanted = strtoll(equals + 1, &end, 0);
   if (end == equals + 1 || *end) { fprintf(stderr, "%s is not a number\n", equals + 1); return 2; }
   size_t size = 0;
-  if (sysctlbyname(argv[1], NULL, &size, NULL, 0)) { perror(argv[1]); return 1; }
+  if (sysctlbyname(argv[1], NULL, &size, NULL, 0)) {
+    if (errno != ERANGE) { perror(argv[1]); return 1; }
+    size = sizeof(int);   // debug.panic_test: a test switch that refuses to be read, an int
+  }
   int small = (int)wanted;
   if (size == 4 && small != wanted) { fprintf(stderr, "number too large\n"); return 2; }
   if (size != 4 && size != 8) { fprintf(stderr, "%s does not hold a number\n", argv[1]); return 1; }

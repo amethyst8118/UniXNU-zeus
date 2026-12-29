@@ -48,6 +48,8 @@ extern kmod_info_t g_kernel_kmod_info;
 
 #define LOG(fmt, ...) printf("zeus-wifi: " fmt "\n", ##__VA_ARGS__)
 
+extern "C" int zeus_wifi_irq; int zeus_wifi_irq = 0;   // kern.zeus_wifi_irq (ZeusUsbEth.c)
+
 namespace {
 volatile uint32_t *gCfg;
 uint32_t gPcieCap, gMsiCap;
@@ -136,7 +138,8 @@ void busyUs(unsigned us) { IODelay(us); }
 // The DesignWare root complex's own MSI receiver: an inbound write to MSI_ADDR (the arena's first page 'gMem.pa', which the endpoint
 // already targets through msiTarget) is taken by the controller instead of memory, sets a bit of status 0 and raises PCIe's msi0 line
 // (SPI 141, level). The handler clears the status (write-one-to-clear) and wakes the worker, which then sleeps until the next MSI
-// instead of looking every millisecond. zeus-wifi-irq=0 keeps the old polling; a storm of empty interrupts falls back to polling by itself.
+// instead of looking every millisecond. kern.zeus_wifi_irq (boot arg zeus-wifi-irq) switches it on a running phone; a storm of empty
+// interrupts falls back to polling by itself, and a wait that ends without an interrupt looks at every vector, so a lost one costs 100 ms.
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 constexpr uint64_t kDbi = 0x60000000;
 constexpr uint32_t kMsiAddrLo = 0x820, kMsiAddrHi = 0x824, kMsiEnable0 = 0x828, kMsiMask0 = 0x82c, kMsiStatus0 = 0x830, kMsiSpi = 141;
@@ -150,7 +153,8 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
 }
 Window gMsiDbi;
 volatile uint32_t gMsiCount, gMsiBits, gMsiPending, gMsiWake;
-bool gMsiAttached;
+bool gMsiAttached, gMsiHooked;
+uint32_t gMsiOldAddr[2], gMsiTimeouts;
 void msiIrq(void *) {
   const uint32_t status = gMsiDbi.va[kMsiStatus0 / 4];
   if (status) gMsiDbi.va[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
@@ -159,27 +163,41 @@ void msiIrq(void *) {
   __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
   static uint32_t empty;
   empty = status ? 0 : empty + 1;
-  if (empty > 100000) { gMsiDbi.va[kMsiEnable0 / 4] = 0; gMsiAttached = false; }   // a line with nothing to clear would storm: poll again
+  if (empty > 100000) { gMsiDbi.va[kMsiEnable0 / 4] = 0; gMsiAttached = false; zeus_wifi_irq = 0; empty = 0; }   // a line with nothing to clear would storm: poll again
   __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
   thread_wakeup(event_t(&gMsiWake));
+}
+// Back to polling: the controller stops taking the writes, which land in the arena's first page again.
+void msiDetach() {
+  gMsiDbi.va[kMsiEnable0 / 4] = 0;
+  gMsiDbi.va[kMsiAddrLo / 4] = gMsiOldAddr[0];
+  gMsiDbi.va[kMsiAddrHi / 4] = gMsiOldAddr[1];
+  gMsiAttached = false;
 }
 int msiAttach() {
   if (!armcpu_spi_attach) return -78;
   if (!gMsiDbi.va && !mapWindow(gMsiDbi, kDbi, 0x1000)) return -12;
+  gMsiOldAddr[0] = gMsiDbi.va[kMsiAddrLo / 4]; gMsiOldAddr[1] = gMsiDbi.va[kMsiAddrHi / 4];
   gMsiDbi.va[kMsiAddrLo / 4] = uint32_t(gMem.pa);
   gMsiDbi.va[kMsiAddrHi / 4] = uint32_t(gMem.pa >> 32);
   gMsiDbi.va[kMsiMask0 / 4] = 0;
   gMsiDbi.va[kMsiEnable0 / 4] = 0xffffffffu;
-  const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
-  gMsiAttached = rc == 0;
-  return rc;
+  const int rc = gMsiHooked ? 0 : armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
+  gMsiHooked = gMsiAttached = rc == 0;
+  if (rc) { msiDetach(); return rc; }
+  __atomic_store_n(&gMsiPending, 0xffffffffu, __ATOMIC_RELEASE);   // what came before the switch: one look at every vector
+  __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
+  return 0;
 }
 // Sleeps until an MSI or ms milliseconds; returns at once if one came since the last wait.
 void msiWait(unsigned ms) {
   if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) return;
   assert_wait_timeout(event_t(&gMsiWake), THREAD_UNINT, ms, NSEC_PER_MSEC);
   if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) { clear_wait(current_thread(), THREAD_AWAKENED); return; }
-  thread_block(THREAD_CONTINUE_NULL);
+  if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+    __atomic_store_n(&gMsiPending, 0xffffffffu, __ATOMIC_RELEASE);
+    gMsiTimeouts = gMsiTimeouts + 1;
+  }
   __atomic_store_n(&gMsiWake, 0u, __ATOMIC_RELEASE);
 }
 void poll() {
@@ -539,14 +557,17 @@ extern "C" void zeus_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
   LOG("drv: started: %d, stage %u", error, nw_wifi_stats.stage);
   if (error) { zeus_wifi_stats[0] = uint32_t(-30); return; }
   zeus_wifi_stats[0] = 30;
-  uint32_t irq = 0;
-  PE_parse_boot_argn("zeus-wifi-irq", &irq, sizeof irq);
-  if (irq) { const int rc = msiAttach(); LOG("drv: MSI interrupt (SPI %u): %s (%d)", kMsiSpi, gMsiAttached ? "on, the worker sleeps between interrupts" : "off, still polling", rc); }
-  else LOG("drv: MSI interrupt off (zeus-wifi-irq=0): polling every 1 ms");
+  PE_parse_boot_argn("zeus-wifi-irq", &zeus_wifi_irq, sizeof zeus_wifi_irq);
+  if (zeus_wifi_irq <= 0) LOG("drv: MSI interrupt off (kern.zeus_wifi_irq=0): polling every 1 ms");
   uint32_t stage = nw_wifi_stats.stage;
   uint64_t slice = nowNs(), next = 0;
   bool net = false;
   for (;;) {
+    if ((zeus_wifi_irq > 0) != gMsiAttached) {
+      if (gMsiAttached) { msiDetach(); LOG("drv: MSI interrupt off: polling every 1 ms"); }
+      else if (const int rc = msiAttach()) { zeus_wifi_irq = 0; LOG("drv: MSI interrupt (SPI %u) refused: %d, still polling", kMsiSpi, rc); }
+      else LOG("drv: MSI interrupt (SPI %u) on, the worker sleeps between interrupts", kMsiSpi);
+    }
     const int busy = nw_wifi_step();
     if (nw_wifi_stats.stage != stage) {
       stage = nw_wifi_stats.stage;
@@ -556,7 +577,7 @@ extern "C" void zeus_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
     if (stage >= 4 && scanOnly) scanTest();
     else if (stage >= 4 && !net) { net = true; netStart(); }
     if (!busy) {
-      if (gMsiAttached) { const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait); }
+      if (gMsiAttached) { const unsigned wait = nw_wifi_wait_ms(100); if (wait) msiWait(wait); }
       else if (!gWake) IOSleep(1);
       gWake = 0; slice = nowNs();
     }
@@ -566,9 +587,9 @@ extern "C" void zeus_wifi_stack_run(vm_offset_t bar, uint32_t barBytes, vm_offse
       next = now + 30000;
       static uint32_t lastMsi;
       const uint32_t msi = gMsiCount, d = msi - lastMsi; lastMsi = msi;
-      LOG("drv: stage %u error %d, device memory %u KiB (peak %u, failures %u), MSI page %08x | irq %s %u total, %u in 30 s (%u/s), bits %08x", stage,
+      LOG("drv: stage %u error %d, device memory %u KiB (peak %u, failures %u), MSI page %08x | irq %s %u total, %u in 30 s (%u/s), bits %08x, waits without one %u", stage,
           nw_wifi_stats.last_err, gMem.used / 1024, gMem.peak / 1024, gMem.failures, *reinterpret_cast<volatile uint32_t *>(gMem.va),
-          gMsiAttached ? "on" : "off", msi, d, d / 30, gMsiBits);
+          gMsiAttached ? "on" : "off", msi, d, d / 30, gMsiBits, gMsiTimeouts);
       // Over-time health: does the link degrade across a long session? Watch the frame rate falling, scans/beacons misbehaving, the
       // RSSI/TX rate dropping, or live DMA buffers piling up (a leak the device-memory counter wouldn't show).
       static uint32_t pFrames, pScans, pBeacons;

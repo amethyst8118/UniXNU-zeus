@@ -47,6 +47,11 @@ static void *gTouchSinkContext = nullptr;
 void native_touch_set_sink(void (*fn)(void *), void *context) { gTouchSink = fn; gTouchSinkContext = context; }
 }
 
+extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *);
+extern "C" int armcpu_spi_mask(uint32_t, bool);
+extern "C" volatile uint32_t native_legacy_panel_off;                  // GopFramebuffer
+extern "C" int zeus_touch_irq; int zeus_touch_irq = 0;                 // kern.zeus_touch_irq (ZeusUsbEth.c)
+
 namespace {
 enum : uint64_t {
   GccBase = 0x100000, GccQup = GccBase + 0x27000, GccVotePage = GccBase + 0x62000,
@@ -590,6 +595,7 @@ struct TouchStats {
 };
 TouchStats gTouch = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xffffffffu, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0, {0}};
 uint8_t gFirstEvents[8][8];
+volatile uint32_t gTouchIrqs, gTouchIrqEmpty;   // pin interrupts, interrupts of the shared line that were not ours
 unsigned gFirstCount;
 
 // ---- stage 4c: publish the active contacts to NativeHidInput (ShengHidInput) --------------------------------------------------
@@ -637,9 +643,9 @@ void ftsSenseOn(void) {
 
 void touchPublish(void) {
   snprintf(zeus_touch_rows[11], sizeof zeus_touch_rows[11],
-           "#touch s4 polls %u int-low %u forced %u events %u down %u move %u up %u ready %u err %u hid %u drain %u/%uus | last id %u x %u y %u | x %u..%u y %u..%u",
+           "#touch s4 polls %u int-low %u forced %u events %u down %u move %u up %u ready %u err %u hid %u drain %u/%uus | irq %u/%u | last id %u x %u y %u | x %u..%u y %u..%u",
            gTouch.polls, gTouch.intLow, gTouch.forced, gTouch.events, gTouch.downs, gTouch.moves, gTouch.ups, gTouch.readies, gTouch.errors,
-           native_touch_hid_reports, gTouch.drains ? gTouch.drainSum / gTouch.drains : 0, gTouch.drainMax, gTouch.lastId, gTouch.lastX, gTouch.lastY, gTouch.minX == 0xffffffffu ? 0 : gTouch.minX, gTouch.maxX,
+           native_touch_hid_reports, gTouch.drains ? gTouch.drainSum / gTouch.drains : 0, gTouch.drainMax, gTouchIrqs, gTouchIrqEmpty, gTouch.lastId, gTouch.lastX, gTouch.lastY, gTouch.minX == 0xffffffffu ? 0 : gTouch.minX, gTouch.maxX,
            gTouch.minY == 0xffffffffu ? 0 : gTouch.minY, gTouch.maxY);
   gTouch.drainMax = gTouch.drainSum = gTouch.drains = 0;
   // The first non-zero events after sensing went on, as raw bytes (row 8, free after stage 3b's pad row was read).
@@ -675,6 +681,56 @@ void touchEvent(const uint8_t e[8]) {
   }
 }
 
+// The controller's interrupt line as a TLMM pin interrupt (sheng TouchProbe.cpp armTouchIrq; pinctrl-sm8450.c has the same register layout):
+// +0x8 INTR_CFG (bit 0 enable, bit 1 polarity, bits 3:2 detection 2 = falling, bit 4 raw status, bits 7:5 target 3 = this processor),
+// +0xc INTR_STATUS (bit 0, acknowledged by writing 0), summary SPI 208. zeus's line is low while the FIFO holds events. Other pins of the
+// summary line are nobody's here: if one of them keeps it up, the whole line is masked and the thread polls again.
+constexpr uint32_t kTlmmIntid = 32 + 208;
+volatile uint32_t gTouchWake;
+bool gTouchIrqOn;
+void touchIrq(void *) {
+  volatile uint32_t *p = gPin[PinInt];
+  static uint32_t empty;
+  if (!(p[3] & 1)) {
+    gTouchIrqEmpty = gTouchIrqEmpty + 1;
+    if (++empty > 1000) { armcpu_spi_mask(kTlmmIntid, true); empty = 0; zeus_touch_irq = 0; }
+    return;
+  }
+  empty = 0;
+  p[3] = 0;
+  gTouchIrqs = gTouchIrqs + 1;
+  __atomic_store_n(&gTouchWake, 1u, __ATOMIC_RELEASE);
+  thread_wakeup(event_t(&gTouchWake));
+}
+void touchIrqSwitch(bool on) {
+  volatile uint32_t *p = gPin[PinInt];
+  uint32_t cfg = p[2] & ~(7u << 5 | 3u << 2 | 1u << 1 | 1u);
+  cfg |= 3u << 5 | 2u << 2 | 1u << 1 | 1u << 4;
+  p[2] = cfg;
+  p[3] = 0;
+  __asm__ volatile("dsb sy" ::: "memory");
+  int rc = 0;
+  if (on) {
+    rc = armcpu_spi_share(kTlmmIntid, touchIrq, nullptr);
+    if (!rc) rc = armcpu_spi_mask(kTlmmIntid, false);
+    if (!rc) p[2] = cfg | 1u;   // enable last
+  }
+  gTouchIrqOn = on && !rc;
+  if (rc) zeus_touch_irq = 0;
+  IOLog("zeus-touch: interrupt line %s (%d)\n", gTouchIrqOn ? "on, the thread sleeps between events" : "off, looking every 8 ms", rc);
+}
+// The pause between two looks. While a finger moves it stays 8 ms, so iOS gets the same reports as before; else the thread sleeps until
+// the line falls (100 ms at most), or without the interrupt 8 ms, 40 ms with the panel off.
+void touchWait(bool moved) {
+  if ((zeus_touch_irq > 0) != gTouchIrqOn) touchIrqSwitch(zeus_touch_irq > 0);
+  if (!gTouchIrqOn) { IOSleep(!moved && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) ? 40 : 8); return; }
+  __atomic_store_n(&gTouchWake, 0u, __ATOMIC_RELEASE);
+  if (moved || !pinGet(PinInt)) { IOSleep(8); return; }   // low now: no edge would come
+  assert_wait_timeout(event_t(&gTouchWake), THREAD_UNINT, 100, NSEC_PER_MSEC);
+  if (__atomic_load_n(&gTouchWake, __ATOMIC_ACQUIRE)) clear_wait(current_thread(), THREAD_AWAKENED);
+  thread_block(THREAD_CONTINUE_NULL);
+}
+
 // The report loop: drain the FIFO when the interrupt line is low, and every tenth look (80 ms) whatever it reads, as hakios does
 // in case the line is missed; otherwise look again in 8 ms.
 void touchLoop(void *, wait_result_t) {
@@ -703,8 +759,8 @@ void touchLoop(void *, wait_result_t) {
       gTouch.drainSum += us; ++gTouch.drains;
       if (us > gTouch.drainMax) gTouch.drainMax = us;
     }
-    if ((gTouch.polls & 63) == 0) touchPublish();   // the log row, every 0.5 s
-    IOSleep(8);
+    if ((gTouch.polls & 63) == 0) touchPublish();   // the log row, every 0.5 s while polling
+    touchWait(processed != 0);
   }
 }
 

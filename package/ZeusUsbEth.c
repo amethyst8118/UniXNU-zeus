@@ -364,13 +364,14 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_txbatch, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 
 /*
  * zeus: switches always set in this kernel (the loader's command line has no room left); name=0 on the command line turns one off.
- * armcpu-psci-idle=3: idle core power-down on CPU 2 only, and only with the panel off. edge-prime-cpu=-1 and sched_rt_avoid_cpu0=0:
- * marble-edge-prime-cpu.patch changes nothing until kern.zeus_prime_cpu names the X2.
+ * armcpu-psci-idle=3: idle core power-down on CPU 2 only, and only with the panel off. edge-prime-cpu=7: drawing threads prefer the X2
+ * (kern.zeus_prime_cpu; the owner's choice on gpum109: smoother, warmer), with the Metal encoder thread not bound (board.toml has no
+ * zeus-bind-enc). sched_rt_avoid_cpu0=0: that part of marble-edge-prime-cpu.patch stays off.
  */
-char PE_builtin_boot_args[] = "armcpu-psci-idle=3 edge-prime-cpu=-1 sched_rt_avoid_cpu0=0";
+char PE_builtin_boot_args[] = "armcpu-psci-idle=3 edge-prime-cpu=7 sched_rt_avoid_cpu0=0";
 
 /* One switch of a running phone, within its range: kern.zeus_* (root). */
-extern int marble_edge_prime_cpu, zeus_bind_enc_value, zeus_gpu_touch;
+extern int marble_edge_prime_cpu, zeus_bind_enc_value, zeus_gpu_touch, zeus_wifi_irq, zeus_touch_irq;
 extern volatile uint32_t marble_prime_stats[4];
 
 static int
@@ -394,6 +395,10 @@ SYSCTL_PROC(_kern, OID_AUTO, zeus_bind_enc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
     &zeus_bind_enc_value, 7, sysctl_zeus_switch, "I", "core of backboardd's next Metal encoder thread (-1 not bound)");
 SYSCTL_PROC(_kern, OID_AUTO, zeus_gpu_touch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     &zeus_gpu_touch, 2000, sysctl_zeus_switch, "I", "ms the GPU keeps its drawing clock after a touch report (0 off)");
+SYSCTL_PROC(_kern, OID_AUTO, zeus_wifi_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &zeus_wifi_irq, 1, sysctl_zeus_switch, "I", "the Wi-Fi worker sleeps until the chip's MSI (0 looks every 1 ms)");
+SYSCTL_PROC(_kern, OID_AUTO, zeus_touch_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &zeus_touch_irq, 1, sysctl_zeus_switch, "I", "the touch thread sleeps until the controller's interrupt line (0 looks every 8 ms)");
 
 static int
 sysctl_zeus_prime_stats SYSCTL_HANDLER_ARGS

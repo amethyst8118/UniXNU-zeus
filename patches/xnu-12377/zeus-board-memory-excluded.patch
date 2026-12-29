@@ -1,0 +1,27 @@
+zeus: ranges the kernel must leave out of its window wherever the loader places it (/chosen/board-memory-excluded, board.toml), next to
+the ones DarwinBoot finds in the UEFI memory map. The map calls 0x96ef00000 + 416 KiB free; Android keeps it reserved.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 6b64bf7..653358e 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -532,6 +532,11 @@ arm_vm_excluded_init(boot_args *args)
+ 	}
+ 	table = (arm_vm_excluded_range_t *)phystokv(table_pa);
+ 
++	/* zeus: first the loader's ranges, then the board's own (/chosen/board-memory-excluded), left out wherever the loader put the window. */
++	for (unsigned int list = 0; list < 2; list++) {
++	if (list == 1 && SecureDTGetProperty(chosen, "board-memory-excluded", (void const **)&pairs, &pairs_size) != kSuccess) {
++		break;
++	}
+ 	for (unsigned int offset = 0; offset + 2 * sizeof(uint64_t) <= pairs_size; offset += 2 * sizeof(uint64_t)) {
+ 		uint64_t base, size, end;
+ 		unsigned int at;
+@@ -570,6 +575,7 @@ arm_vm_excluded_init(boot_args *args)
+ 			count--;
+ 		}
+ 	}
++	}
+ 	if (count == 0) {
+ 		return;
+ 	}

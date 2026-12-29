@@ -201,7 +201,10 @@ chip_id = "457"
 # 0x840000000-0x97fffffff (5 GiB) with a reserved tail from 0x96ef68000.
 # 0x12e000000 (4.6875 GiB) stays below that tail. 4.5 GiB since 2026-11-17: with 2 GiB the desktop boot (153
 # processes, Data RAM disk in the window) ran down to 0x771 free pages and jetsam stalled. aston/sheng use 0x130000000.
-owned_memory_size = "0x120000000"
+# Since gpum111 one window over both high banks, 0x800000000 to 0x96ee00000, without the two gaps between them: 5795 MiB instead of 4608
+# (~/zeus-next/memsim/sim.py checks the loader's choice against /proc/iomem). NativeMetal never used the GPU pool that lay in the rest.
+owned_memory_size = "0x16ee00000"
+owned_memory_excluded_ranges = 64
 # DarwinBoot lists free runs outside the window (/chosen/darwinboot-memory-outside) for the GPU pool (package/GpuMemoryPool.cpp,
 # which keeps only Android's System RAM outside the window: the high bank below 0x840000000 and 0x960000000..0x96ef00000).
 owned_memory_outside_ranges = 8
@@ -217,6 +220,11 @@ sleep-disabled = 1
 # it through /defaults (PE_get_default). At 1024 memorystatus kept killing daemons ("vnode jetsam : 1024 desired,
 # 1950 numvnodes") once 8 cores ran ~280 processes. 65536 as guacamole (mkadt.py); the uncapped formula gives 74752.
 "kern.maxvnodes" = 65536
+
+# (base, size) pairs of little-endian u64: 0x839700000+0x600000, 0x83bb00000+0x4500000, 0x96ef00000+0x11100000 are not free System RAM in Android's /proc/iomem
+# (patches/xnu-12377/zeus-board-memory-excluded.patch).
+[adt.chosen.bytes]
+board-memory-excluded = "000070390800000000006000000000000000b03b0800000000005004000000000000f06e090000000000101100000000"
 
 [adt.product.string]
 # The framebuffer path is 8-bit until the panel driver lands; the panel is P3.

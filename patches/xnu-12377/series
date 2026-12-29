@@ -12,6 +12,9 @@ zeus-smp-poc-cleans.patch
 zeus-smp-kernel-clean.patch
 zeus-no-bulk-setway.patch
 zeus-pmap-extra-dram.patch
+# One window over both high DRAM banks (UniXNU macOS 27.3 profile, UniXNU-fuxi); board.toml owned_memory_excluded_ranges.
+window-memory-excluded-ranges.patch
+zeus-board-memory-excluded.patch
 uke-idle-timer-rearm.patch
 # iOS 26 userland from a Data seed.
 zeus-migration-rerun.patch

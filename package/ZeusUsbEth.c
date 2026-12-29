@@ -366,9 +366,9 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_usb_txbatch, CTLTYPE_INT | CTLFLAG_RW | CTLFL
  * zeus: switches always set in this kernel (the loader's command line has no room left); name=0 on the command line turns one off.
  * armcpu-psci-idle=3: idle core power-down on CPU 2 only, and only with the panel off. edge-prime-cpu=7: drawing threads prefer the X2
  * (kern.zeus_prime_cpu; the owner's choice on gpum109: smoother, warmer), with the Metal encoder thread not bound (board.toml has no
- * zeus-bind-enc). sched_rt_avoid_cpu0=0: that part of marble-edge-prime-cpu.patch stays off.
+ * zeus-bind-enc). zeus-wifi-irq=1: the Wi-Fi worker sleeps until an interrupt (gpum110). sched_rt_avoid_cpu0=0: that part of marble-edge-prime-cpu.patch stays off.
  */
-char PE_builtin_boot_args[] = "armcpu-psci-idle=3 edge-prime-cpu=7 sched_rt_avoid_cpu0=0";
+char PE_builtin_boot_args[] = "armcpu-psci-idle=3 edge-prime-cpu=7 sched_rt_avoid_cpu0=0 zeus-wifi-irq=1";
 
 /* One switch of a running phone, within its range: kern.zeus_* (root). */
 extern int marble_edge_prime_cpu, zeus_bind_enc_value, zeus_gpu_touch, zeus_wifi_irq, zeus_touch_irq;

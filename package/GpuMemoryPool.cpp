@@ -30,6 +30,8 @@ extern "C" {volatile uint32_t native_gpu_pool_reserved_kib;}
 
 namespace {
 struct Range {uint64_t base, end;};
+// Since gpum111 XNU's window covers all of these (board.toml owned_memory_size), so DarwinBoot lists none of them and the pool is empty;
+// NativeMetal never took a buffer from it (served 0 in every log since gpum90).
 // Android /proc/iomem (zeus, OS3.0.3.0): 800000000-8396fffff, 839d00000-83bafffff System RAM; 840000000-97fffffff System RAM with
 // 96ef00000.. reserved. XNU's window is 0x840000000..0x960000000.
 constexpr Range kAllowed[] = {

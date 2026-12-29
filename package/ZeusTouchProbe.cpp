@@ -50,7 +50,7 @@ void native_touch_set_sink(void (*fn)(void *), void *context) { gTouchSink = fn;
 extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *);
 extern "C" int armcpu_spi_mask(uint32_t, bool);
 extern "C" volatile uint32_t native_legacy_panel_off;                  // GopFramebuffer
-extern "C" int zeus_touch_irq; int zeus_touch_irq = 0;                 // kern.zeus_touch_irq (ZeusUsbEth.c)
+extern "C" int zeus_touch_irq; int zeus_touch_irq = 1;                 // kern.zeus_touch_irq (ZeusUsbEth.c); on since gpum111, the owner tested it on gpum110
 
 namespace {
 enum : uint64_t {

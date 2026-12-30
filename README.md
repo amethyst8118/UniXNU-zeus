@@ -1,4 +1,4 @@
-# UniXNU zeus — iOS 27 on the Xiaomi 12 Pro
+# UniXNU zeus — iOS 26/27 on the Xiaomi 12 Pro
 
 > **Work in progress.** The iOS 26 kernel already reached the kext stage on zeus
 > (branch `main`); this branch moves to iOS 27 to reuse cupid's much larger
